@@ -1,15 +1,45 @@
 import os
+from typing import Any, Callable
+
+from scipy.interpolate import PchipInterpolator, CubicSpline, Akima1DInterpolator
+from scipy.interpolate._cubic import PchipInterpolator
+
 from typing_extensions import Union, Tuple, List, Any
 import time
 import psutil
 
 import numpy as np
-import scipy
 
 from numba import njit, prange
 
 
 HARTREE2ICM = 219474.63
+DTYPE = np.float32
+
+# polynomial fit function dictionary
+POLYFIT = {"cheb": np.polynomial.chebyshev.chebfit,
+           "herm": np.polynomial.hermite.hermfit,
+           "lagu": np.polynomial.laguerre.lagfit,
+           "none": None}
+
+POLYFIT_COMBINED = {"pchip": PchipInterpolator,
+                    "cusp":CubicSpline,
+                    "akima": Akima1DInterpolator}
+
+
+POLYVAL = {"cheb": np.polynomial.chebyshev.chebval,
+           "herm": np.polynomial.hermite.hermval,
+           "lagu": np.polynomial.laguerre.lagval}
+
+POLYVAL_COMBINED = {"pchip": None,
+                    "cusp": None,
+                    "akima": None}
+
+def avail_poly() -> dict[str, Callable[..., Any] | Callable[..., Any] | Callable[..., Any] | None]:
+    return POLYFIT | POLYFIT_COMBINED
+
+def get_HARTREE2ICM() -> float:
+    return HARTREE2ICM
 
 
 ########################################
@@ -69,6 +99,37 @@ def tensorise(X_mat: np.ndarray, X_tensor) -> np.ndarray:
                 X_tensor[k, i, j] = X_mat[i * X_tensor.shape[2] + j, k]
     return X_tensor
 
+def nmode_matricize(tensor: np.ndarray, modes: list):
+    """
+    Matricize (unfold) an N-dimensional tensor along multiple modes.
+
+    :param tensor: N-dimensional input tensor.
+    :param modes: List of dimensions to keep in the rows (0-based indexing).
+    :return: Matricized tensor of shape (prod(shape[modes]), -1).
+    """
+    shape = tensor.shape  # Original shape
+    num_dims = len(shape)  # Number of dimensions
+    all_modes = set(range(num_dims))  # Set of all dimensions
+
+    # Ensure modes are sorted to maintain order
+    modes = sorted(modes)
+
+    # Compute new row and column shapes
+    row_shape = [shape[m] for m in modes]  # Dimensions that stay as rows
+    col_shape = [shape[m] for m in all_modes if m not in modes]  # Flatten remaining
+
+    # Compute the final shape
+    new_row_dim = np.prod(row_shape)  # Product of row dimensions
+    new_col_dim = np.prod(col_shape)  # Product of column dimensions
+
+    # Permute the tensor so that selected modes come first
+    permute_order = modes + [m for m in all_modes if m not in modes]
+    permuted_tensor = np.transpose(permute_order, axes=permute_order)
+
+    # Reshape into a 2D matrix
+    matricized_tensor = permuted_tensor.reshape(new_row_dim.item(), new_col_dim.item())
+
+    return matricized_tensor
 
 ########################################
 #                  svd                 #
@@ -98,12 +159,16 @@ def svd_random(A_t: np.ndarray, r: int, p: int, full_matrices: bool = True) \
     :return: U, sigma, V, U \Sigma and V of matrix A_t
     """
     m, n = np.shape(A_t)
-    omega = np.random.randn(n, r + p)
+    omega = np.random.randn(n, r + p).astype(A_t.dtype)
     Y = A_t @ omega
     Q, R = np.linalg.qr(Y)
+    Q = np.ascontiguousarray(Q)
+
     B = Q.T @ A_t
     U_B, sigma, V = svd(B, full_matrices=full_matrices)
-    U = Q @ U_B[:, :r]
+    U_B_slice = np.ascontiguousarray(U_B[:, :r])
+
+    U = Q @ U_B_slice
     sigma = sigma[:r]
     V = V[:, :r]
     return U, sigma, V
@@ -131,11 +196,11 @@ def m_m_m(U_t: np.ndarray, U_l: np.ndarray, U_r: np.ndarray) -> np.ndarray:
     U_l_x, U_l_y = U_l.shape
     U_r_x, U_r_y = U_r.shape
 
-    B_t = np.zeros((U_t_y, U_l_y, U_r_y))
+    B_t = np.zeros((U_t_y, U_l_y, U_r_y)).astype(U_t.dtype)
 
     for i in prange(0, U_l_y):
         for j in prange(0, U_r_y):
-            product = np.zeros((U_l_x * U_r_x, 1))
+            product = np.zeros((U_l_x * U_r_x, 1)).astype(U_t.dtype)
             for l in prange(U_l_x):
                 product[l * U_r_x: (l + 1) * U_r_x] = (U_l[l, i] * U_r[:, j]).reshape(-1, 1)
             B_t[:, i, j] = (U_t.T @ product).reshape(B_t[:, i, j].shape)
@@ -179,13 +244,15 @@ def t_m_m(index: np.ndarray,
 
 
 
-
-
 ########################################
 #              polynomial              #
 ########################################
 
-def construction_polynomial(U_t: np.ndarray, poly_fit, deg: int, coor: Union[np.ndarray, list]) -> np.ndarray:
+def construction_polynomial(U_t: np.ndarray,
+                            poly,
+                            deg: int,
+                            quad: Union[np.ndarray, list],
+                            dtype) -> PchipInterpolator | Any:
     """
     Each column in the U_t will be interpolated by polynomial indicated
     by poly_fit with its degree deg.
@@ -193,48 +260,45 @@ def construction_polynomial(U_t: np.ndarray, poly_fit, deg: int, coor: Union[np.
     :param U_t: np.ndarray,
     :param poly_fit: function, numpy polynomial fit function
     :param deg: int, degree of polynomial
-    :param coor: np.ndarray
+    :param quad: np.ndarray
     :return: U_c: np.ndarray,
     """
-    U_c = np.zeros((deg + 1, U_t.shape[1]))
-    for i in range(U_t.shape[1]):
-        U_c[:, i] = poly_fit(coor, U_t[:, i], deg)
+
+    if poly in POLYFIT:
+        U_c = POLYFIT[poly](quad, U_t, deg).astype(dtype)
+    elif poly in POLYFIT_COMBINED:
+        U_c = POLYFIT_COMBINED[poly](quad, U_t, axis=0)
+    else:
+        raise KeyError("Unknown polynomial fit")
     return U_c
 
 
-def reconstruction_polynomial(U_c: np.ndarray,
-                              polyval,
-                              coor: Union[np.ndarray, list]) -> np.ndarray:
+def reconstruction_polynomial(U_c: np.ndarray | PchipInterpolator,
+                              poly,
+                              quad: Union[np.ndarray, list],
+                              dtype) -> np.ndarray:
     """
     U_t will be reconstructed from chebyshev basis U_c.
 
     :param U_c: np.ndarray
     :param polyval:
-    :param coor:
+    :param quad:
     :param d: int
     :return: U_t: np.ndarray, full basis reconstructed by chebyshev
     """
 
-    U_t = np.zeros((len(coor), U_c.shape[1]))
-
-    for i in range(U_c.shape[1]):
-        U_t[:, i] = polyval(coor, U_c[:, i]).reshape(-1, )
-
+    if poly in POLYVAL:
+        U_t = np.zeros((len(quad), U_c.shape[1])).astype(U_c.dtype)
+        for i in range(U_c.shape[1]):
+            U_t[:, i] = POLYVAL[poly](quad, U_c[:, i]).reshape(-1, )
+    elif poly in POLYFIT_COMBINED:
+        U_t = U_c(quad).astype(dtype)
+    else:
+        raise KeyError("Unknown polynomial fit")
     return U_t
 
-def print_logo():
-    logo = r"""
-   ╔═════════════════════════════════════════════════╗
-   ║  ██╗  ██╗████████╗    ███████╗██████╗  ██████╗  ║
-   ║  ██║  ██║╚══██╔══╝    ██╔════╝██╔══██╗ ██╔══██╗ ║
-   ║  ███████║   ██║  ███╗ ███████╗██████╔╝ ██████╔╝ ║
-   ║  ██╔══██║   ██║  ╚══╝ ██╔════╝██╔══██╗ ██╔═██║  ║
-   ║  ██║  ██║   ██║       ██║     ██████╔╝ ██║ ║██╗ ║  
-   ║  ╚═╝  ╚═╝   ╚═╝       ╚═╝      ╚════╝  ╚═╝ ╚══╝ ║  
-   ║             Powered by Zixing QIU               ║   
-   ╚═════════════════════════════════════════════════╝
-    """
-    print(logo)
+
+
 
 
 

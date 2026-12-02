@@ -1,11 +1,9 @@
 import numpy as np
 from numba import prange, njit
 
-from tensor.nuwa import reconstruction_polynomial
+from tensor.nuwa import reconstruction_polynomial, DTYPE
 from tensor.nuwa import Node
 from .kernel import Kernel
-
-from ..NN import LayerNorm
 
 """
 Concatenate kernel
@@ -22,21 +20,17 @@ class Concatenate_Kernel(Kernel):
     def __init__(self):
         super().__init__(name="Concatenate_Kernel")
 
-    @staticmethod
-    def node_init_index(node: Node, feature):
-        if node.is_leaf():
-            mode = node.get_cache("mode")
-            node.update_cache({"index": feature[:, mode]})
 
     @staticmethod
-    def node_forward(node: Node,
-                     feature,
+    def node_forward(self: Node,
+                     coor,
+                     U_l,
+                     U_r,
                      activation,
-                     BN,
                      LN,
                      DO_rate,
-                     poly_base,
-                     dtype=np.float64,
+                     poly,
+                     dtype=DTYPE,
                      *args,
                      **kwargs):
         """
@@ -48,25 +42,19 @@ class Concatenate_Kernel(Kernel):
         :param node:
         :return:
         """
-        if node.is_root():
-            U_l = node.left.get_cache("U_t")
-            U_r = node.right.get_cache("U_t")
-            B_t = node.get_cache("B_t")
-
+        if self.is_root():
+            B_t = self.get_param("B_t")
             kron_prod = kron_concatenate(U_l, U_r, np.zeros((U_l.shape[0], U_l.shape[1] * U_r.shape[1])))
-
             A_predict = kron_prod @ B_t
 
-            node.update_cache({"kron_prod": kron_prod})
+            self.update_buffer({"kron_prod": kron_prod})
             return A_predict
 
-        if node.is_inner():
+        if self.is_inner():
             """
             index flow in preparation
             """
-            U_l = node.left.get_cache("U_t")
-            U_r = node.right.get_cache("U_t")
-            B_t = node.get_cache("B_t")
+            B_t = self.get_param("B_t")
 
             kron_prod = kron_concatenate(U_l=U_l,
                                          U_r=U_r,
@@ -80,44 +68,53 @@ class Concatenate_Kernel(Kernel):
 
             # layer normalisation
             if LN:
-
-                layer_norm = LayerNorm(d=U_t.shape[1])
+                layer_norm = self.get_param("LN")
                 U_t = layer_norm(U_t)
-                node.update_cache({"LN": layer_norm})
+                self.update_param({"LN": layer_norm})
 
             # Dropout layer
             thres = np.random.rand(*U_t.shape)
             U_t[thres <= DO_rate] = 0
 
-            # node.update_cache({"thres": thres})
-            node.update_cache({"kron_prod": kron_prod})
-            node.update_cache({"U_t": U_t})
+            self.update_buffer({"thres": thres})
+            self.update_buffer({"kron_prod": kron_prod})
+            self.update_buffer({"U_t": U_t})
 
-        if node.is_leaf():
-            """ reconstruct base in each step """
-            coor = node.get_cache("index")
-            U_c = node.get_cache("U_c")
-            U_t = reconstruction_polynomial(U_c, poly_base, coor).astype(dtype)
-            node.update_cache({"U_t": U_t})
+            return U_t.astype(dtype)
+
+        if self.is_leaf():
+            mode = self.get_buffer("mode")
+            coor_node = coor[:, mode]
+            self.update_buffer({"coor": coor_node})
+
+            U_c = self.get_buffer("U_c")
+            U_t = reconstruction_polynomial(U_c, poly, coor_node, dtype)
+            self.update_buffer({"U_t": U_t})
+
+            return U_t.astype(dtype)
 
 
     @staticmethod
-    def node_backward(node: Node,
-                      feature,
+    def node_backward(self,
+                      U_l,
+                      U_r,
+                      grad_0,
+                      l_is_leaf,
+                      r_is_leaf,
                       activation,
                       BN,
                       LN,
                       DO_rate,
-                      dtype=np.float64):
-        if node.is_root():
-            # 0: read cached C and W and initial gradient
-            cache = node.get_cache()
-            kron_prod = cache["kron_prod"]
-            B_t = cache["B_t"]
-            grad_0 = cache["grad_0"]
+                      dtype=DTYPE):
 
-            U_l = node.left.get_cache("U_t")
-            U_r = node.right.get_cache("U_t")
+        if self.is_root():
+            # 0: read cached C and W and initial gradient
+            buffer = self.get_buffer()
+            params = self.get_param()
+            kron_prod = buffer["kron_prod"]
+            B_t = params["B_t"]
+
+
             U_l_x, U_l_y = U_l.shape
             U_r_x, U_r_y = U_r.shape
 
@@ -125,48 +122,44 @@ class Concatenate_Kernel(Kernel):
             grad_B_t = kron_prod.T @ grad_0
             grad_0 = grad_0 @ B_t.T
 
-            if node.left.is_leaf():
+            self.update_buffer({"B_t_grad": grad_B_t.astype(dtype)})
+
+            if l_is_leaf:
                 grad_kron_left = None
             else:
                 grad_kron_left = np.zeros((U_l_x, U_l_y))
 
-            if node.right.is_leaf():
+            if r_is_leaf:
                 grad_kron_right = None
             else:
                 grad_kron_right = np.zeros((U_r_x, U_r_y))
 
             if grad_kron_left is not None or grad_kron_right is not None:
                 grad_kron_left, grad_kron_right = kron_grad_concatenate(sample_index=None,
-                                                                        U_l=U_l,
-                                                                        U_r=U_r,
-                                                                        grad_0=grad_0,
-                                                                        grad_l=grad_kron_left,
-                                                                        grad_r=grad_kron_right)
-            if grad_kron_left is not None:
-                node.left.update_cache({"grad_0": grad_kron_left.astype(dtype)})
-            if grad_kron_right is not None:
-                node.right.update_cache({"grad_0": grad_kron_right.astype(dtype)})
+                                                                U_l=U_l,
+                                                                U_r=U_r,
+                                                                grad_0=grad_0,
+                                                                grad_l=grad_kron_left,
+                                                                grad_r=grad_kron_right)
 
-            node.update_cache({"B_t_grad": grad_B_t.astype(dtype)})
+                return grad_kron_left, grad_kron_right
 
-            node.clean_cache("kron_prod")
 
-        if node.is_inner():
+        if self.is_inner():
             # 0. read cache
-            cache = node.get_cache()
-            B_t = cache["B_t"]
-            kron_prod = cache["kron_prod"]
-            grad_0 = cache["grad_0"]
-            U_t = cache["U_t"]
-            # thres = cache["thres"]
+            buffer = self.get_buffer()
+            params = self.get_param()
+            kron_prod = buffer["kron_prod"]
+            B_t = params["B_t"]
+            U_t = buffer["U_t"]
+            thres = buffer["thres"]
 
             # 1. Drop out gradient
-            # grad_0[thres < DO_rate] = 0
+            grad_0[thres < DO_rate] = 0
 
             # 2. LN gradient
             if LN:
-
-                layer_norm = node.get_cache("LN")
+                layer_norm = self.get_param("LN")
                 grad_0 = layer_norm.backward(grad_0)
 
             # 2.activation gradient
@@ -177,36 +170,34 @@ class Concatenate_Kernel(Kernel):
             grad_B_t = kron_prod.T @ grad_0
             grad_0 = grad_0 @ B_t.T
 
-            node.update_cache({"B_t_grad": grad_B_t.astype(dtype)})
+            self.update_buffer({"B_t_grad": grad_B_t.astype(dtype)})
 
             # leaf update gradient
 
-            U_l = node.left.get_cache("U_t")
-            U_r = node.right.get_cache("U_t")
             U_l_x, U_l_y = U_l.shape
             U_r_x, U_r_y = U_r.shape
 
-            if node.left.is_leaf():
+            if l_is_leaf:
                 grad_kron_left = None
             else:
                 grad_kron_left = np.zeros((U_l_x, U_l_y))
 
-            if node.right.is_leaf():
+            if r_is_leaf:
                 grad_kron_right = None
             else:
                 grad_kron_right = np.zeros((U_r_x, U_r_y))
 
             if grad_kron_left is not None or grad_kron_right is not None:
                 grad_kron_left, grad_kron_right = kron_grad_concatenate(sample_index=None,
-                                                                        U_l=U_l,
-                                                                        U_r=U_r,
-                                                                        grad_0=grad_0,
-                                                                        grad_l=grad_kron_left,
-                                                                        grad_r=grad_kron_right)
-            node.left.update_cache({"grad_0": grad_kron_left})
-            node.right.update_cache({"grad_0": grad_kron_right})
-            node.clean_cache("kron_prod")
-            node.clean_cache("U_t")
+                                                                U_l=U_l,
+                                                                U_r=U_r,
+                                                                grad_0=grad_0,
+                                                                grad_l=grad_kron_left,
+                                                                grad_r=grad_kron_right)
+
+                return grad_kron_left, grad_kron_right
+
+        return None, None
 
 
 @njit(parallel=True, nogil=True, fastmath=True)

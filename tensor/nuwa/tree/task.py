@@ -61,7 +61,7 @@ class Task:
         task = self._copy_from_self(copy.deepcopy(self.func), copy.deepcopy(*self.args), copy.deepcopy(**self.kwargs))
         return task
 
-    def start(self, node=None) -> Any:
+    def start(self, node=None, *args, **kwargs) -> Any:
         """
         When start is called, it will start the func and parse args and
         kwargs into func.
@@ -69,7 +69,7 @@ class Task:
         :param node: None, no need to fill in
         :return: Any, returns of func
         """
-        self._result = self.func(*self._args, **self._kwargs)
+        self._result = self.func(*self._args, *args, **self._kwargs, **kwargs)
         return self._result
 
 
@@ -93,7 +93,7 @@ class NodeTask(Task):
         """
         super().__init__(func, *args, **kwargs)
 
-    def start(self, node=None) -> Any:
+    def start(self, node=None, *args, **kwargs) -> Any:
         """
         Rewrite start() method in Task class. Node class is included as
 

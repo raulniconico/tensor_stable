@@ -2,6 +2,7 @@ import sys
 import os
 import numpy as np
 from numba import njit, prange
+from ..nuwa import DTYPE
 
 # sys.path.insert(0, "../../..")
 
@@ -102,7 +103,7 @@ def PES_HONO(x_r2: np.ndarray,
     mesh = np.meshgrid(*grid, indexing="ij")
     A = np.vectorize(energy_point)(*mesh)
 
-    return A
+    return A.astype(DTYPE)
 
 
 def PES_HONO_4D(
@@ -184,7 +185,7 @@ def PES_HONO_4D(
     # 2. create mesh from coors
     mesh = np.meshgrid(*grid, indexing="ij")
     a = np.vectorize(energy_point)(*mesh)
-    return a
+    return a.astype(DTYPE)
 
 
 def Coulomb_PES(x_0, x_1, x_2, x_3, x_4, x_5, la=1e-1) -> np.ndarray:
@@ -195,7 +196,7 @@ def Coulomb_PES(x_0, x_1, x_2, x_3, x_4, x_5, la=1e-1) -> np.ndarray:
     # 2. create mesh from coors
     mesh = np.meshgrid(*grid, indexing='ij')
     a = np.vectorize(energy_point)(*mesh)
-    return a
+    return a.astype(DTYPE)
 
 
 def Quadrant(*args) -> np.ndarray:
@@ -219,7 +220,7 @@ def Quadrant(*args) -> np.ndarray:
     # 2. create mesh from coors
     mesh = np.meshgrid(*grid)
     a = np.vectorize(energy_point)(*mesh)
-    return a
+    return a.astype(DTYPE)
 
 
 def Quadrant_strong_coupling(*args, weight: float = 1) -> np.ndarray:
@@ -249,7 +250,7 @@ def Quadrant_strong_coupling(*args, weight: float = 1) -> np.ndarray:
     # 2. create mesh from coors
     mesh = np.meshgrid(*grid)
     a = np.vectorize(energy_point)(*mesh)
-    return a
+    return a.astype(DTYPE)
 
 
 def Quadrant_weak_coupling(*args, weight: float = 1e-3) -> np.ndarray:
@@ -278,7 +279,7 @@ def Quadrant_weak_coupling(*args, weight: float = 1e-3) -> np.ndarray:
     # 2. create mesh from coors
     mesh = np.meshgrid(*grid)
     a = np.vectorize(energy_point)(*mesh)
-    return a
+    return a.astype(DTYPE)
 
 
 def Quadrant_combined_coupling(*args) -> np.ndarray:
@@ -306,4 +307,4 @@ def Quadrant_combined_coupling(*args) -> np.ndarray:
     # 2. create mesh from coors
     mesh = np.meshgrid(*grid)
     a = np.vectorize(energy_point)(*mesh)
-    return a
+    return a.astype(DTYPE)

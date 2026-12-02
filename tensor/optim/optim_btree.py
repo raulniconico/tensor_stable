@@ -1,11 +1,12 @@
+from types import MethodType
 from typing import Union
 import numpy as np
 
-from ..HTD import HT_Btree, Node, NodeTask
-from ..HTD import polynomial, POLYFIT, POLYVAL
-from ..nuwa.util import svd_random
 
-from ..nuwa import ACTIVATIONS
+from ..HTD import HT_Btree, NodeTask, node_construction_FBR
+from ..nuwa import DTYPE, BNode, Node
+from ..nuwa.util import svd_random, POLYFIT, POLYVAL, nmode_matricize, construction_polynomial, reconstruction_polynomial
+from ..nuwa.F.NN import *
 
 from .kernel import *
 
@@ -20,49 +21,45 @@ class Optim_Btree(HT_Btree):
 
     # Available kernels for Btree
     KERNEL = {"HTD": HTD_kernel,
-              "single_entry": Single_Entry_Kernel,
-              "concatenate": Concatenate_Kernel,
-              "multi_single_entry": Multi_Single_Entry_Kernel}
+              "concatenate": Concatenate_Kernel}
+    INITIALISATION = ["none", "xavier_normal", "xavier_uniform", "rankwise"]
 
     def __init__(self,
-                 k: Union[list, tuple, np.ndarray],
-                 shape: Union[list, tuple, np.ndarray],
-                 name: str,
+                 k: Union[dict, int],
+                 shape: tuple,
                  kernel: str,
-                 initialisation: str = "xavier",
-                 init_factor: float = 1.0,
+                 mode: dict | None = None,
+                 initialisation: str = "none",
+                 init_rate: float = 1.0,
                  activation: str = None,
                  BN: bool = False,
                  LN: bool = False,
+                 name: str = "Optim_Btree",
                  device="cpu",
-                 model: str = None,
-                 dtype=np.float64):
-        """
+                 dtype=DTYPE):
 
-        :param k: List, the rank of each level of node
-        :param shape: List, the (explicit or implicit) shape of each node
-        :param name: str, name of the Optim Btree for heritage class
-        :param kernel: str, name of the kernel
-        :param initialisation: str, initialization of the weights
-        :param init_factor: float, an initial factor of the weights, multiply element-wisely to the weights
-        :param activation: str, activation function
-        :param BN: Batch normalization, not support for SGD
-        :param LN: Layer normalization, first test Failure
-        :param device: str, device for computation
-        :param model: str, (To be Deprecated) model name
-        :param dtype:
-        """
-
-        super(Optim_Btree, self).__init__(shape=shape, device=device, model=model, dtype=dtype)
-        self.k = k
+        # with a combined mode, the number of leaves is (number of nodes + 1) / 2 instead of len(shape)
+        super().__init__(k=k, dim=len(shape) if mode is None else (len(mode) + 1) // 2, mode=mode, device=device, dtype=dtype)
         self.name = name
+        self.shape = shape
+        self.k = k
         self.BN = BN
         self.LN = LN
         self.activation = activation
         self.initialisation = initialisation
-        self.init_factor = init_factor
+        self.init_rate = init_rate
 
         self.kernel = kernel
+
+        Optim_Btree.init(self)
+
+    def __call__(self, *args, **kwargs):
+        return self.forward(*args, **kwargs)
+
+    def __setstate__(self, state):
+        # nodes drop their kernel bound methods when pickled (see Node.__getstate__): rebind them after loading
+        self.__dict__.update(state)
+        self.init_kernel()
 
     def print(self):
         print(
@@ -75,40 +72,6 @@ class Optim_Btree(HT_Btree):
         """)
 
     @property
-    def k(self) -> Union[list, tuple]:
-        """
-        node rank list
-        :return : node rank
-        """
-        return self._k
-
-    @k.setter
-    def k(self, k: Union[list, tuple]):
-        """
-        node rank list
-        :param k: node rank list
-        :return: None
-        """
-        self._k = k
-
-    @property
-    def dim(self):
-        """
-        dimension of the fitting PES
-        :return: int, the dimension of the fitting PES
-        """
-        return np.size(self.shape)
-
-    @dim.setter
-    def dim(self, dim):
-        """
-        dimension of the fitting PES
-        :param dim:
-        :return:
-        """
-        return
-
-    @property
     def kernel(self):
         return self._kernel
 
@@ -116,6 +79,37 @@ class Optim_Btree(HT_Btree):
     def kernel(self, kernel: str):
         assert kernel in self.KERNEL, "kernel must be one of: " + ", ".join(self.KERNEL)
         self._kernel = self.KERNEL[kernel]
+
+    @property
+    def shape(self):
+        return self._shape
+
+    @shape.setter
+    def shape(self, shape: tuple | None):
+
+        self._shape = np.zeros((len(self.get_ids()), 1), dtype=np.int32)
+
+        for i, id in enumerate(self.get_leaves()):
+            # combined (coupled) leaves hold the product of their modes' sizes
+            self._shape[id] = int(np.prod([shape[int(m)] for m in self.mode[id]]))
+
+        for id in self.traverse("leaves-to-root"):
+            node_left = self.get_left(id)
+            node_right = self.get_right(id)
+            shape_left = self._shape[node_left] if node_left != -1 else 1
+            shape_right = self._shape[node_right] if node_left != -1 else 1
+
+            if not self.is_leaf(id):
+                self._shape[id] = shape_left * shape_right
+
+    @property
+    def initialisation(self):
+        return self._initialisation
+
+    @initialisation.setter
+    def initialisation(self, initialisation: str):
+        assert initialisation in self.INITIALISATION, "initialisation must be one of: " + ", ".join(self.INITIALISATION)
+        self._initialisation = initialisation
 
     @property
     def BN(self) -> bool:
@@ -177,210 +171,205 @@ class Optim_Btree(HT_Btree):
         else:
             self._activation = None
 
-    @property
     def params(self):
-        def node_get_params(node):
-            return
-        return
+        params = {}
+        for id in self.get_ids():
+            if self.is_root(id) or self.is_inner(id):
+                node = self.get_nodes(id)
+                node_param = {}
+                B_t = node.get_param("B_t")
+                node_param["B_t"] = B_t
+                if self.BN:
+                    node_param["BN_gamma"] = node.BN.gamma
+                    node_param["BN_beta"] = node.BN.beta
+                if self.LN:
+                    node_param["LN_gamma"] = node.LN.gamma
+                    node_param["LN_beta"] = node.LN.beta
+                params.update({id: node_param})
+        return params
 
 
-    def pretrain(self, btree):
-        raise NotImplementedError
+    def init_factors(self, A: np.ndarray = None):
 
-    def init_factors(self, A: np.ndarray = None, random_p: int = 10, random_c: int = 100) -> None:
-        """
-        Initialise the factors of the btree.
-
-        The factors are initialized randomly as matrices.
-
-        First, generate a multinomial random matrix; its mean and std are randomly initialized. Then, this matrix is
-         SVD and finally only the left factor of SVD is stocked.
-
-        :param A: np.ndarray, None by default. Target tensor to be optimised.
-        :param random_p: int, 10 by default. Random factor of randomised SVD
-        :param random_c:
-        :return: None
-        """
-
-        def multinomial(shape: int, k: int) -> np.ndarray:
+        def _init_factors(node: BNode,
+                          k: int,
+                          shape: int,
+                          A: np.ndarray = None,
+                          random_p: int = 10,
+                          dtype=DTYPE) -> None:
             """
-            Define multinomial function for random matrix
+            Initialise the factors of the tree.
 
-            :param shape: int, the row size of random matrix
-            :param k: int, the column size of random matrix
-            :return:
+            The factors are initialized randomly as matrices.
+
+            First, generate a multinomial random matrix; its mean and std are randomly initialized. Then, this matrix is
+             SVD and finally only the left factor of SVD is stocked.
+
+            :param A: np.ndarray, None by default. Target tensor to be optimised.
+            :param random_p: int, 10 by default. Random factor of randomised SVD
+            :param random_c:
+            :return: None
             """
-            sigma = np.random.uniform(0, 1)
-            mu = np.random.uniform(0, 1)
-            # sigma, mu = 1, 0
-            x, y = np.meshgrid(np.linspace(-1, 1, k), np.linspace(-1, 1, shape))
-            d = np.sqrt(x ** 2 + y ** 2) + np.random.uniform(0, 1) * x * y
-            gaus = np.exp(-((d - mu) ** 2 / (2.0 * sigma ** 2)))
-            return gaus
 
-        if A is not None:
-            """ Use apriori tensor A to generate basis """
-            for node in self.get_leaves():
-                # generate A_t
-                I_t = node.get_cache("mode")
-                I_t_p = [i for i in list(range(len(A.shape))) if i not in I_t]
-                shape0 = np.prod(np.array(A.shape)[I_t])
-                shape1 = np.prod(np.array(A.shape)[I_t_p])
-
-                for i in range(len(I_t)):
-                    A = np.moveaxis(A, I_t[-1], 0)
-
-                A_t = A.reshape((shape0, shape1)).astype(self.dtype)
-                # SVD
-                rank = self.k[-len(node.get_cache("mode"))]
-                U_t, S, VH = svd_random(A_t, rank, random_p, full_matrices=False)
-
-                # update U_t, rank and singular value
-                node.update_cache({"U_t": U_t.astype(self.dtype), "rank": U_t.shape[1]})
-
-        else:
-            """ Use multinomial generated basis """
-            for node in self.get_leaves():
-                shape = self.shape[int(node.get_cache("mode"))]
-                k = self.k[-len(node.get_cache("mode"))]
-
-                """ 
-                Following code is commented cause the random generation of orthogonal
-                matrix is problematic.
+            def multinomial(shape: int, k: int, dtype=DTYPE) -> np.ndarray:
                 """
-                # if shape >= k:
-                #     random_matrix = np.random.randn(shape, k).astype(self.dtype)
-                #     U_t = scipy.linalg.orth(random_matrix)
-                #     node.update_cache({"U_t": U_t.astype(self.dtype), "rank": U_t.shape[1]})
-                # else:
-                #     random_matrix = np.random.randn(k, shape).astype(self.dtype)
-                #     U_t = scipy.linalg.orth(random_matrix).T
-                #     node.update_cache({"U_t": U_t.astype(self.dtype), "rank": U_t.shape[1]})
+                Define multinomial function for random matrix
 
-                if shape >= k:
-                    random_matrix = multinomial(shape, k).astype(self.dtype)
-                    U_t, S, VH = svd_random(random_matrix, k, random_p, full_matrices=True)
-                    node.update_cache({"U_t": U_t.astype(self.dtype), "rank": U_t.shape[1]})
+                :param shape: int, the row size of random matrix
+                :param k: int, the column size of random matrix
+                :return:
+                """
+                sigma = np.random.uniform(0, 1)
+                mu = np.random.uniform(0, 1)
+                # sigma, mu = 1, 0
+                x, y = np.meshgrid(np.linspace(-1, 1, k), np.linspace(-1, 1, shape))
+                d = np.sqrt(x ** 2 + y ** 2) + np.random.uniform(0, 1) * x * y
+                gaus = np.exp(-((d - mu) ** 2 / (2.0 * sigma ** 2))).astype(dtype)
+                return gaus
+
+            if node.is_leaf():
+                if A is not None:
+                    I_t = node.get_buffer("mode")
+                    A_t = nmode_matricize(A, I_t)
+                    U_t, S, VH = svd_random(A_t, k, random_p, full_matrices=False)
+                    node.update_buffer({"U_t": U_t.astype(dtype=dtype)})
+                    node.update_buffer({"rank": U_t.shape[1]})
+
                 else:
-                    random_matrix = multinomial(k, shape).astype(self.dtype)
-                    U_t, S, VH = svd_random(random_matrix, k, random_p, full_matrices=True)
-                    node.update_cache({"U_t": U_t.astype(self.dtype)[:shape, :], "rank": U_t.shape[1]})
+                    if shape >= k:
+                        random_matrix = multinomial(shape, k, dtype=dtype)
+                        U_t, S, VH = svd_random(random_matrix, k, random_p, full_matrices=True)
+                        node.update_buffer({"U_t": U_t.astype(dtype)})
+                        node.update_buffer({"rank": U_t.shape[1]})
+                    else:
+                        random_matrix = multinomial(k, shape, dtype=dtype)
+                        U_t, S, VH = svd_random(random_matrix, k, random_p, full_matrices=True)
+                        node.update_buffer({"U_t": U_t[:shape, :].astype(dtype)})
+                        node.update_buffer({"rank": U_t.shape[1]})
+
+        for node_id in self.get_leaves():
+            node = self.get_nodes(node_id)
+            _init_factors(node=node,
+                               k=self.k[node_id],
+                               shape=self.shape[node_id][0],
+                               A=A,
+                               dtype=self.dtype)
 
     def init_weights(self):
-        """
-        Initial B_t in Btree.
+        def _init_weights(node: Node,
+                          k: int,
+                          k_l: int,
+                          k_r: int,
+                          shape_l: int,
+                          shape_r: int,
+                          initialisation: str,
+                          init_rate: float,
+                          BN: bool = False,
+                          LN: bool = False,
+                          dtype: np.dtype = DTYPE,
+                          device: str = "cpu",
+                          *args, **kwargs):
+            """
+            Initial B_t in Btree.
 
-        :return: None
-        """
-        def node_init_weights(node: Node, k: tuple):
+            :return: None
+            """
+
             # Root node
             if node.is_root():
-                rank_l = node.left.get_cache("rank")
-                rank_r = node.right.get_cache("rank")
-                shape_l = node.left.get_cache("shape")[0]
-                shape_r = node.right.get_cache("shape")[0]
 
-                if self.initialisation == "xavier":
-                    sigma = np.sqrt(2 / (shape_l * shape_r))
-                    B_t = np.random.normal(0, sigma, size=(rank_l * rank_r, 1)) * self.init_factor
-                elif self.initialisation == "rankwise":
-                    B_t = np.random.randn(rank_l * rank_r, 1) * np.sqrt(1 / (rank_l * rank_r)) * self.init_factor
-                elif self.initialisation == "none":
-                    B_t = np.ones((rank_l * rank_r, 1)) / (rank_l * rank_r) * self.init_factor
+                if initialisation == "xavier_normal":
+                    sigma = np.sqrt(2 / (k_l * k_r * 1))
+                    B_t = np.random.normal(0, sigma, size=(k_l * k_r, 1)) * init_rate
+                elif initialisation == "xavier_uniform":
+                    sigma = np.sqrt(6 / (k_l * k_r * 1))
+                    B_t = np.random.uniform(-sigma, sigma, size=(k_l * k_r, 1))* init_rate
+                elif initialisation == "rankwise":
+                    B_t = np.random.randn(k_l * k_r, 1) * np.sqrt(1 / (k_l * k_r)) * init_rate
+                elif initialisation == "none":
+                    B_t = np.ones((k_l * k_r, 1)) / (k_l * k_r) * init_rate
                 else:
                     raise Exception("Initialisation method is not supported!")
 
-                node.update_cache({"B_t": B_t, "rank": 1}) # the rank in root is always 1 due to the vectorization
-                node.update_cache({"B_t_grad": np.zeros_like(B_t)})
+                node.update_param({"B_t": B_t.astype(dtype)})
+                node.update_buffer({"B_t_grad": np.zeros_like(B_t).astype(dtype)})
 
             # Inner node
             elif node.is_inner():
-                rank = k[-len(node.get_cache("mode"))]
-                rank_l = node.left.get_cache("rank")
-                rank_r = node.right.get_cache("rank")
-                shape_l = node.left.get_cache("shape")[0]
-                shape_r = node.right.get_cache("shape")[0]
-
-                if self.initialisation == "xavier":
-                    sigma = np.sqrt(2 / (shape_l * shape_r))
-                    B_t = np.random.normal(0, sigma, size=(rank_l * rank_r, rank)) * self.init_factor
-                elif self.initialisation == "rankwise":
-                    B_t = np.random.randn(rank_l * rank_r, rank) * np.sqrt(1 / (rank_l * rank_r)) * self.init_factor
-                elif self.initialisation == "none":
-                    B_t = np.ones((rank_l * rank_r, rank)) / (rank_l * rank_r * rank) * self.init_factor
+                if initialisation == "xavier_normal":
+                    sigma = np.sqrt(2 / (k_l * k_r * k))
+                    B_t = np.random.normal(0, sigma, size=(k_l * k_r, k)) * init_rate
+                elif initialisation == "xavier_uniform":
+                    sigma = np.sqrt(6 / (k_l * k_r * k))
+                    B_t = np.random.uniform(-sigma, sigma, size=(k_l * k_r, k)) * init_rate
+                elif initialisation == "rankwise":
+                    B_t = np.random.randn(k_l * k_r, k) * np.sqrt(1 / (k_l * k_r)) * init_rate
+                elif initialisation == "none":
+                    B_t = np.ones((k_l * k_r, k)) / (k_l * k_r * k) * init_rate
                 else:
                     raise Exception("Initialisation method is not supported!")
 
-                node.update_cache({"B_t": B_t, "rank": rank})
-                node.update_cache({"B_t_grad": np.zeros_like(B_t)})
+                node.update_param({"B_t": B_t.astype(dtype)})
+                node.update_buffer({"B_t_grad": np.zeros_like(B_t).astype(dtype)})
 
-        self.distribute_task(
-            NodeTask(node_init_weights, self.k), sequence="leaves_to_root", start_node_task=True)
+            if node.is_root() or node.is_inner():
+                if BN:
+                    batch_norm = BatchNorm(d=k, dtype=self.dtype)
+                    node.update_param({"BN": batch_norm})
+                if LN:
+                    layer_norm = LayerNorm(d=k, dtype=self.dtype)
+                    node.update_param({"LN": layer_norm})
 
-    def init_shape(self):
-        """
-        Initial the shape (in case sparse, the imaginary shape) of U_t
 
-        :return:
-        """
-        def node_init_shape(node: Node, k: tuple, shape):
-            if node.is_root():
-                shape_left = node.left.get_cache("shape")
-                shape_right = node.right.get_cache("shape")
-                node.update_cache({"shape": (shape_left[0] * shape_right[0], 1)})
-
-            elif node.is_inner():
-                rank = k[-len(node.get_cache("mode"))]
-                shape_left = node.left.get_cache("shape")
-                shape_right = node.right.get_cache("shape")
-                node.update_cache({"shape": (shape_left[0] * shape_right[0], rank)})
-
-            elif node.is_leaf():
-                node.update_cache({"shape": (shape[int(node.get_cache("mode"))], k[-1])})
-
-            # print(node.get_cache("shape"))
-        self.distribute_task(
-            NodeTask(node_init_shape, self.k, self.shape), sequence="leaves_to_root", start_node_task=True)
-
+        for node_id in self.get_non_leaf():
+            _init_weights(node=self.get_nodes(node_id),
+                               k=self.k[node_id],
+                               k_l=self.k[self.get_left(node_id)],
+                               k_r=self.k[self.get_right(node_id)],
+                               shape_l=self.shape[self.get_left(node_id)][0],
+                               shape_r=self.shape[self.get_right(node_id)][0],
+                               initialisation=self.initialisation,
+                               init_rate=self.init_rate,
+                               BN=self.BN,
+                               LN=self.LN,
+                               dtype=self.dtype)
 
     def init_kernel(self):
-        """
-        Set the forward and backward propagation from kernel
 
-        :return:
-        """
-        self.__setattr__("node_forward", self.kernel.node_forward)
-        self.__setattr__("node_backward", self.kernel.node_backward)
-        self.__setattr__("node_init_index", self.kernel.node_init_index)
+        def _init_kernel(node, kernel):
+            """
+            Set the forward and backward propagation from kernel
+
+            :return:
+            """
+            node.node_forward = MethodType(kernel.node_forward, node)
+            node.node_backward = MethodType(kernel.node_backward, node)
+            node.node_init_index = MethodType(kernel.node_init_index, node)
+
+        for node in self.get_nodes():
+            _init_kernel(node, self.kernel)
+
+
+    def init_shape(self):
+
+        def node_init_shape(node, shape):
+            node_shape = shape[node.get_id()]
+            node.update_buffer({"shape": node_shape})
+
+        self.distribute_task(NodeTask(node_init_shape, self.shape), start_node_task=True)
+
 
     def init(self, A: np.ndarray = None):
         assert self.shape is not None, f"The shape must be defined!"
         assert self.k is not None, f"The k must be defined!"
 
-        # kernel provides node forward, back, and init index functions
+        # kernel provides node forward, back functions
         self.init_kernel()
-
-        # initial node mode and the shape of node frame
-        self.init_mode()
         self.init_shape()
 
         # init B_t, U_t
         self.init_factors(A)
         self.init_weights()
-
-
-    def init_index(self, *args, **kwargs):
-        """
-        Kernel defined function
-
-
-
-        :param args:
-        :param kwargs:
-        :return:
-        """
-        self.distribute_task(NodeTask(self.node_init_index, *args, **kwargs), sequence="root_to_leaves",
-                             start_node_task=True)
 
     def forward(self, *args, **kwargs):
         raise NotImplementedError
@@ -397,240 +386,185 @@ class Optim_Btree(HT_Btree):
 
 class HTD_Optim_Btree(Optim_Btree):
 
-    """
-    FORBIDDEN TO USE
-    """
-    _first = True
-
     def __init__(self,
-                 k: tuple,
+                 k: Union[dict, int],
                  shape: tuple,
-                 device: str = "cpu",
+                 mode: dict | None = None,
+                 initialisation: str = "xavier_normal",
+                 init_rate: float = 1.0,
                  kernel: str = "HTD",
-                 initialisation: str = "xavier",
-                 init_factor: float = 1.0,
                  activation: str = None,
                  BN: bool = False,
+                 LN: bool = False,
                  DO_rate: float = 0.,
-                 dtype=np.float64):
+                 device: str = "cpu",
+                 dtype=DTYPE):
 
         super(HTD_Optim_Btree, self).__init__(name="HTD_Optim_Btree",
                                               k=k,
                                               shape=shape,
+                                              mode=mode,
                                               kernel=kernel,
                                               initialisation=initialisation,
-                                              init_factor=init_factor,
+                                              init_rate=init_rate,
                                               activation=activation,
                                               BN=BN,
+                                              LN=LN,
                                               device=device,
                                               dtype=dtype,
                                               )
 
         self.DO_rate = DO_rate
 
-    @classmethod
-    def pretrain(cls, btree):
-        optim_btree = cls(k=btree.k,
-                          shape=btree.shape,
-                          activation=btree.activation,
-                          BN=btree.BN,
-                          DO_rate=btree.DO_rate,
-                          dtype=btree.dtype)
+    # def init_index(self, index):
+    #     """
+    #
+    #     :return:
+    #     """
+    #     index_list = [None for i in range(len(self.get_ids()))]
+    #
+    #     for node_id in self.get_ids():
+    #         node = self.get_nodes(node_id)
+    #         parent_id = self.get_parent(node_id)
+    #         parent_left_id = self.get_left(parent_id)
+    #         parent_right_id = self.get_right(parent_id)
+    #         right_shape = self.shape[parent_right_id]
+    #
+    #         if self.is_root(node):
+    #             self.update_buffer({"index": index.reshape((-1,))})
+    #         else:
+    #             index = index_list[parent_id]
+    #             if parent_left_id == node_id:
+    #                 node.update_buffer({"index": np.sort(np.unique(index // right_shape)).astype(int)})
+    #             elif parent_right_id == node_id:
+    #                 node.update_buffer({"index": np.sort(np.unique(index % right_shape)).astype(int)})
+    #             else:
+    #                 raise Exception("The node is neither left or right child of parent")
 
-        optim_btree.algo = btree.algo
-        optim_btree.root = btree.root
-        return optim_btree
+    def forward(self, index):
 
-    @property
-    def first(self):
-        return self._first
+        U_t_list = [None for _ in range(len(self.get_nodes()))]
 
-    @first.setter
-    def first(self, first: bool) -> None:
-        self._first = first
+        for node_id in self.get_ids()[::-1]:
+            node = self.get_nodes(node_id)
+            left_id = self.get_left(node_id)
+            right_id = self.get_right(node_id)
 
-    def forward(self, feature):
-        """
 
-        :param feature:
-        :return:
-        """
-        self.init_index(feature)
+            U_t_list[node_id] = node.node_forward(index=index,
+                                                  U_l = U_t_list[left_id],
+                                                  U_r = U_t_list[right_id],
+                                                  activation=self.activation,
+                                                  BN=self.BN,
+                                                  LN=self.LN,
+                                                  DO_rate=self.DO_rate,
+                                                  dtype=self.dtype)
+        return U_t_list[self.get_root()]
 
-        """
-        In the first forward of the btree, the B_t in the root has been initialied in init() but still
-        need to be normalised. The normalisation is based on the size of feature. 
-        """
-        if self.first:
-            if self.initialisation == "xavier":
-                B_t = self.root.get_cache("B_t")
-                shape_l = self.root.left.get_cache("shape")[0]
-                shape_r = self.root.right.get_cache("shape")[0]
-                self.root.update_cache({"B_t": B_t *
-                                               self.init_factor * np.sqrt(2 / (shape_l * shape_r + feature.shape[0]))})
+    def backward(self, grad_0) -> None:
+        grad_0_list = [None for _ in range(len(self.get_ids()))]
+        grad_0_list[self.get_root()] = grad_0
 
-            elif self.initialisation == "rankwise":
-                B_t = self.root.get_cache("B_t")
-                rank_l = self.root.left.get_cache("rank")
-                rank_r = self.root.right.get_cache("rank")
-                self.root.update_cache({"B_t": B_t *
-                                               self.init_factor * np.sqrt(2 / (rank_l * rank_r + feature.shape[0]))})
-            else:
-                raise Exception("Initialisation method is not supported!")
+        for node_id in self.get_ids():
+            node = self.get_nodes(node_id)
+            left_id = self.get_left(node_id)
+            right_id = self.get_right(node_id)
 
-            self.first = False
+            if self.is_inner(node_id) or self.is_root(node_id):
+                grad_left, grad_right = node.node_backward(U_l = self.get_nodes(left_id).get_buffer("U_t"),
+                                                   U_r = self.get_nodes(right_id).get_buffer("U_t"),
+                                                   grad_0 = grad_0_list[node_id],
+                                                   l_is_leaf =self.is_leaf(left_id),
+                                                   r_is_leaf =self.is_leaf(right_id),
+                                                   activation=self.activation,
+                                                   BN=self.BN,
+                                                   LN=self.LN,
+                                                   DO_rate=self.DO_rate,
+                                                   dtype=self.dtype
+                                                   )
+                grad_0_list[left_id] = grad_left
+                grad_0_list[right_id] = grad_right
 
-        """ parse to forward """
-        A_predict = self.distribute_task(
-            NodeTask(self.node_forward,
-                     feature=feature,
-                     activation=self.activation,
-                     BN=self.BN,
-                     LN=self.LN,
-                     DO_rate=self.DO_rate,
-                     dtype=self.dtype), sequence="leaves_to_root", start_node_task=True)
-        return A_predict
-
-    def backward(self) -> None:
-        self.distribute_task(
-            NodeTask(self.node_backward,
-                     feature=None,
-                     activation=self.activation,
-                     BN=self.BN,
-                     LN=self.LN,
-                     DO_rate=self.DO_rate,
-                     dtype=self.dtype,
-                     ), sequence="root_to_leaves", start_node_task=True)
 
     def predict(self, feature):
-        A_predict = self.distribute_task(
-            NodeTask(self.node_forward, feature, self.activation, self.BN, DO_rate=0), sequence="leaves_to_root",
-            start_node_task=True)
-        return A_predict
+        raise NotImplementedError
+
+
 
 
 class HT_FBR_Optim_Btree(Optim_Btree):
-    _first = True
 
     def __init__(self,
-                 k: Union[tuple, np.ndarray],
-                 shape: Union[tuple, np.ndarray],
+                 k: Union[dict, int],
+                 shape: Union[tuple],
                  kernel: str = "concatenate",
+                 mode: dict | None = None,
+                 initialisation: str = "none",
+                 init_rate: float = 1.0,
                  activation: str = None,
                  BN: bool = False,
                  LN: bool = False,
                  DO_rate: float = 0.,
                  poly: str = "none",
-                 deg: int = None,
-                 coor: tuple = None,
+                 deg: Union[int, dict] = None,
+                 quad: Union[np.ndarray, list, tuple] = None,
                  device: str = "cpu",
-                 dtype=np.float64,
+                 dtype=DTYPE,
                  *args,
                  **kwargs):
-        """
-        The Optimisation btree is an implementation of the trainable btree with HSVD or HT-FBR format. Optim_Btree, not
-        like its father class, contains every component for optimisation.
-
-        :param k: Union[tuple, np.ndarray], node rank, tuple or np.ndarray.
-        :param shape: Union[tuple, np.ndarray], the shape of the imaginary grid of tensor.
-        :param device: str, "cpu" by default. Current accuracy setting only allows "cpu" training
-        :param activation:
-        :param BN:
-        :param DO_rate:
-        :param poly:
-        :param deg:
-        :param coor:
-        :param dtype:
-        """
 
         super(HT_FBR_Optim_Btree, self).__init__(k=k,
                                                  shape=shape,
+                                                 kernel = kernel,
+                                                 mode=mode,
+                                                 initialisation=initialisation,
+                                                 init_rate=init_rate,
                                                  activation=activation,
                                                  BN=BN,
                                                  LN=LN,
                                                  name="HT-FBR_Optim_Btree",
                                                  device=device,
-                                                 kernel=kernel,
                                                  dtype=dtype)
-        if coor is not None:
-            assert len(coor) == np.size(
-                shape), "'coor' should be a list whose length is equal to the dimension of 'shape'"
+        if quad is not None:
+            assert len(quad) == np.size(
+                shape), "'quad' should be a list whose length is equal to the dimension of 'shape'"
 
         self.DO_rate = DO_rate
         self.poly = poly
         self.deg = deg
-        self.coor = coor
+        self.quad = quad
+
+        self.init()
+
+    def __call__(self, *args, **kwargs):
+        return self.forward(*args, **kwargs)
 
     @property
     def interval(self) -> list:
-        assert self.coor is not None
+        assert self.quad is not None
         inter = []
         for i in range(self.dim):
-            inter.append((np.min(self.coor[i]), np.max(self.coor[i])))
+            inter.append((np.min(self.quad[i]), np.max(self.quad[i])))
         return inter
 
     @interval.setter
     def interval(self, interval):
         return
 
-    @property
-    def first(self):
-        return self._first
-
-    @first.setter
-    def first(self, first: bool) -> None:
-        self._first = first
-
-    @classmethod
-    def pretrain(cls, btree):
-        """
-        Load a pretrained BTree model. It heritages the weight, the shape and other polynomial settings if existed.
-        Some of the training parameters, on the contrary, are not preserved like Drop rate, training device etc.
-
-        :param btree: Optim_Btree, the pretrained btree.
-        :return: Optim_Btree
-        """
-        optim_btree = cls(k=btree.k, shape=btree.shape)
-        optim_btree.root = btree.root
-        optim_btree.model = btree.model
-        optim_btree.poly = btree.poly
-        optim_btree.coor = btree.coor
-        optim_btree.activation = btree.activation
-        optim_btree.BN = btree.BN
-
-        return optim_btree
-
     def construct_poly(self):
         assert self.poly is not None, f"The poly must be defined!"
-        assert self.coor is not None, f"The coor must be defined!"
+        assert self.quad is not None, f"The quad must be defined!"
         assert self.deg is not None, f"The deg must be defined!"
 
         if self.poly != "none":
-            self.distribute_task(NodeTask(polynomial, POLYFIT[self.poly], self.deg, self.coor, self.dtype),
-                                 sequence="leaves_to_root", start_node_task=True)
+            for id in self.get_leaves():
+                node = self.get_nodes(int(id))
+                # combined leaves keep their grid U_t (stored as U_c), interpolated by tensor product in forward
+                if len(self.mode[id]) > 1:
+                    node.update_buffer({"U_c": node.get_buffer("U_t")})
+                    continue
+                node_construction_FBR(node=node, poly=self.poly, deg=self.deg[id], quad=self.quad, dtype=self.dtype)
 
-    """
-    Following code is included in the concatenate kernel since only in concatenate kernel need to reconstruct poly 
-    in each step
-    """
-    # def reconstruct_poly(self):
-    #     """
-    #     Reconstruct the factor of leaves U_t by interpolating U_c with the given coordinates.
-    #     The coordinates should have the same dimension as btree.
-    #     :param coor:
-    #     :return:
-    #     """
-    #
-    #     def node_reconstruct_poly(node, poly_base, dtype):
-    #         if node.is_leaf():
-    #             coor = node.get_cache("index")
-    #             U_c = node.get_cache("U_c")
-    #             U_t = reconstruction_polynomial(U_c, poly_base, coor).astype(dtype)
-    #             node.update_cache({"U_t": U_t})
-    #
-    #     assert self.poly is not None, f"The poly must be indicated by setting btree.coor"
-    #     task = NodeTask(node_reconstruct_poly, poly_base=POLYVAL[self.poly], dtype=self.dtype)
-    #     self.distribute_task(task, sequence="leaves_to_root", start_node_task=True)
 
     def init(self, A: np.ndarray = None):
         assert self.shape is not None, f"The shape must be defined!"
@@ -639,43 +573,83 @@ class HT_FBR_Optim_Btree(Optim_Btree):
         super(HT_FBR_Optim_Btree, self).init()
         self.construct_poly()
 
-    def forward(self, feature):
+    def forward(self, coor):
+
+        U_t_list = [None for _ in range(len(self.get_nodes()))]
+
+        for node_id in self.get_ids()[::-1]:
+            node = self.get_nodes(node_id)
+            left_id = self.get_left(node_id)
+            right_id = self.get_right(node_id)
+
+            if self.is_leaf(node_id) and len(self.mode[node_id]) > 1 and self.poly != "none":
+                U_t_list[node_id] = self._combined_leaf_forward(node_id, coor)
+                continue
+
+            U_t_list[node_id] = node.node_forward(coor=coor,
+                                                  U_l=U_t_list[left_id],
+                                                  U_r=U_t_list[right_id],
+                                                  poly=self.poly,
+                                                  activation=self.activation,
+                                                  LN=self.LN,
+                                                  DO_rate=self.DO_rate,
+                                                  dtype=self.dtype)
+        return U_t_list[self.get_root()]
+
+    def _combined_leaf_forward(self, node_id: int, coor: np.ndarray) -> np.ndarray:
+        """
+        Combined (coupled) leaf: U(x_m1, x_m2, ...) = (W_m1 (x) W_m2 (x) ...) @ U_grid, where W_m are the 1D cardinal
+        weights of 'poly' on quad[m] (polynomial fit of the identity) and (x) is the row-wise Kronecker product.
+        U_grid is stored in the 'U_c' buffer; the evaluated U_t is stored in 'U_t' for backward.
+        """
+        assert self.quad is not None, "combined leaves need 'quad' to interpolate"
+        node = self.get_nodes(node_id)
+        n = coor.shape[0]
+
+        W = None
+        for m in self.mode[node_id]:
+            m = int(m)
+            quad_m = np.asarray(self.quad[m], dtype=self.dtype)
+            U_c_m = construction_polynomial(U_t=np.eye(quad_m.size, dtype=self.dtype), poly=self.poly,
+                                            deg=self.deg[node_id], quad=quad_m, dtype=self.dtype)
+            W_m = np.asarray(reconstruction_polynomial(U_c_m, self.poly, coor[:, [m]], self.dtype)).reshape(n, -1)
+            W = W_m if W is None else (W[:, :, None] * W_m[:, None, :]).reshape(n, -1)
+
+        U_t = (W @ node.get_buffer("U_c")).astype(self.dtype)
+        node.update_buffer({"U_t": U_t})
+        return U_t
 
 
-        # 1. initial index in each node, initialisation defined in kernel
-        self.init_index(feature)
+    def backward(self, grad_0) -> None:
+        grad_0_list = [None for _ in range(len(self.get_ids()))]
+        grad_0_list[self.get_root()] = grad_0
 
-        """ following line is included in the concatenate kernel"""
-        # self.reconstruct_poly()
+        for node_id in self.get_ids():
+            node = self.get_nodes(node_id)
+            left_id = self.get_left(node_id)
+            right_id = self.get_right(node_id)
 
-        # 2. forward defined in kernel
-        task = NodeTask(self.node_forward,
-                        feature=None,
-                        activation=self.activation,
-                        BN=self.BN,
-                        LN=self.LN,
-                        poly_base=POLYVAL[self.poly],
-                        DO_rate=self.DO_rate,
-                        dtype=self.dtype)
-        A_predict = self.distribute_task(task, sequence="leaves_to_root", start_node_task=True)
+            if self.is_inner(node_id) or self.is_root(node_id):
+                grad_left, grad_right = node.node_backward(U_l = self.get_nodes(left_id).get_buffer("U_t"),
+                                                   U_r = self.get_nodes(right_id).get_buffer("U_t"),
+                                                   grad_0 = grad_0_list[node_id],
+                                                   l_is_leaf =self.is_leaf(left_id),
+                                                   r_is_leaf =self.is_leaf(right_id),
+                                                   activation=self.activation,
+                                                   BN=self.BN,
+                                                   LN=self.LN,
+                                                   DO_rate=self.DO_rate,
+                                                   dtype=self.dtype
+                                                   )
+                grad_0_list[left_id] = grad_left
+                grad_0_list[right_id] = grad_right
 
-        return A_predict
-
-    def backward(self) -> None:
-        # 1. backpropagated defined in kernel
-        task = NodeTask(self.node_backward,
-                        feature=None,
-                        activation=self.activation,
-                        BN=self.BN,
-                        LN=self.LN,
-                        DO_rate=self.DO_rate)
-        self.distribute_task(task, sequence="root_to_leaves", start_node_task=True)
 
     def grad(self, feature: np.ndarray, h: float = 1e-6) -> np.ndarray:
-        assert self.coor is not None, f"the interpolation of coordinates should not be None. To set, use btree.coor = "
+        assert self.quad is not None, f"the interpolation of coordinates should not be None. To set, use tree.quad = "
         for i in range(self.dim):
             assert self.interval[i][0] < feature[0, i] < self.interval[i][1], \
-                "the feature index should be in the interval of 'btree.coor'"
+                "the feature index should be in the interval of 'tree.quad'"
 
         gradient = np.zeros((self.dim, 1), dtype=self.dtype)
         for i in range(self.dim):

@@ -3,11 +3,10 @@ from .dataset import *
 from .dataloader import *
 from .optim_btree import *
 from .util import *
-from .NN import *
 
-
-__all__ = ["Dataset", "Dataloader", "Optim_Btree", "HTD_Optim_Btree", "HT_FBR_Optim_Btree"]
-__version__ = "0.0.1"
+__all__ = ["Dataset", "Dataloader", "Optim_Btree", "HTD_Optim_Btree", "HT_FBR_Optim_Btree",
+           "SGD", "Adam", "AdaMax", "ModelConfig", "save", "load"]
+__version__ = "1.0.0"
 
 
 

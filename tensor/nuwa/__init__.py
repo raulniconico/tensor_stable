@@ -1,10 +1,10 @@
-from .nn import *
+from .F import *
 from .tensor import *
-from .btree import *
+from .tree import *
 from .util import *
 
 
-__version__ = "0.0.1"
+__version__ = "2.0.0"
 
 
 # ############## phantom functions ##############

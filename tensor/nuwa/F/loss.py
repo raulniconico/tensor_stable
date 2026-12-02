@@ -1,4 +1,4 @@
-########################################
+    ########################################
 #                 RMSE                 #
 ########################################
 import numpy as np
@@ -7,17 +7,47 @@ from mpl_toolkits.axes_grid1 import make_axes_locatable
 from numba import njit
 
 
-@njit
-def RMSE(X: np.ndarray, Y: np.ndarray) -> np.ndarray:
-    """
-    Calculate RMSE of X and Y
+class RMSE:
+    def __init__(self) -> None:
+        return
 
-    :param X: np.ndarray
-    :param Y: np.ndarray
-    :return: np.float64, RMSE of X and Y
-    """
-    assert X.shape == Y.shape, "X and Y must have same shape"
-    return np.sqrt(((X - Y) ** 2).mean())
+    def __call__(self, X: np.ndarray, Y: np.ndarray):
+        return self.RMSE(X, Y)
+
+    @staticmethod
+    @njit
+    def RMSE(X: np.ndarray, Y: np.ndarray) -> np.ndarray:
+        """
+        Calculate RMSE of X and Y
+
+        :param X: np.ndarray
+        :param Y: np.ndarray
+        :return: np.float64, RMSE of X and Y
+        """
+        assert X.shape == Y.shape, "X and Y must have same shape"
+        return np.sqrt(((X - Y) ** 2).mean())
+
+    @staticmethod
+    @njit
+    def grad(X: np.ndarray, Y: np.ndarray) -> np.ndarray:
+        return (X - Y) / (X.size * np.sqrt(1 / X.size * (X - Y) ** 2) + 1)
+
+class MSE:
+    def __init__(self):
+        return
+
+    def __call__(self, X: np.ndarray, Y: np.ndarray):
+        return self.MSE(X, Y)
+
+    @staticmethod
+    @njit(fastmath=True, nogil=True, parallel=True, cache=True)
+    def MSE(X: np.ndarray, Y: np.ndarray) -> np.ndarray:
+        return ((X - Y) ** 2).mean()
+
+    @staticmethod
+    @njit(fastmath=True, nogil=True, parallel=True, cache=True)
+    def grad(X: np.ndarray, Y: np.ndarray) -> np.ndarray:
+        return (2 / X.size) * (X - Y)
 
 
 @njit(nogil=True)
@@ -28,20 +58,6 @@ def cum_rmse(X: np.ndarray, Y: np.ndarray) -> np.ndarray:
     sorted_idx = np.argsort(X, axis=0)
     rmse = np.sqrt(np.cumsum((X[sorted_idx] - Y[sorted_idx]) ** 2) / Y.size)
     return rmse
-
-
-@njit(fastmath=True, nogil=True, parallel=True, cache=True)
-def MSE(X: np.ndarray, Y: np.ndarray) -> np.ndarray:
-    return ((X - Y) ** 2).mean()
-
-
-@njit(fastmath=True, nogil=True, parallel=True, cache=True)
-def MSE_grad(X: np.ndarray, Y: np.ndarray) -> np.ndarray:
-    return (2 / X.size) * (X - Y)
-
-
-def RMSE_grad(X: np.ndarray, Y: np.ndarray) -> np.ndarray:
-    return (X - Y) / (X.size * np.sqrt(1 / X.size * (X - Y) ** 2) + 1)
 
 
 ########################################

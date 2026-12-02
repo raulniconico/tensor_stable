@@ -3,7 +3,8 @@ from numba import njit, prange
 from .kernel import Kernel
 import numpy as np
 
-from tensor.nuwa import Node
+from ...nuwa import Node
+from ...nuwa import DTYPE
 
 
 class HTD_kernel(Kernel):
@@ -11,28 +12,17 @@ class HTD_kernel(Kernel):
         super().__init__(name="HTD_Kernel")
 
     @staticmethod
-    def node_init_index(node: Node, feature):
-        if node.is_root():
-            node.update_cache({"index": feature.reshape((-1,))})
-        else:
-            feature = node.parent.get_cache("index")
-            if node.parent.left is node:
-                right_x = int(node.parent.right.get_cache("shape")[0])
-                node.update_cache({"index": np.sort(np.unique(feature // right_x)).astype(int)})
-            elif node.parent.right is node:
-                right_x = int(node.parent.right.get_cache("shape")[0])
-                node.update_cache({"index": np.sort(np.unique(feature % right_x)).astype(int)})
-            else:
-                raise Exception("The node is neither left or right child of parent")
-
-    @staticmethod
-    def node_forward(node: Node,
-                     feature,
+    def node_forward(self: Node,
+                     index,
+                     U_l,
+                     U_r,
                      activation,
                      BN: bool,
                      LN:bool,
                      DO_rate: float,
-                     dtype=np.float64):
+                     dtype=DTYPE,
+                     *args,
+                     **kwargs):
         """
         Forward propagation
 
@@ -47,50 +37,39 @@ class HTD_kernel(Kernel):
 
         :return:
         """
+        if self.is_leaf():
+            return self.get_buffer("U_t")
 
-        if node.is_inner() or node.is_root():
-            U_l = node.left.get_cache("U_t")
-            U_r = node.right.get_cache("U_t")
-            B_t = node.get_cache("B_t")
+        if self.is_inner() or self.is_root():
+            B_t = self.get_param("B_t")
 
             """ root """
-            if node.is_root():
-                A_predict = np.zeros((np.size(feature), 1), dtype=dtype)
-                kron_prod = np.zeros((np.size(feature), B_t.shape[0]), dtype=dtype)
+            if self.is_root():
+                A_predict = np.zeros((np.size(index), 1), dtype=dtype)
+                kron_prod = np.zeros((np.size(index), B_t.shape[0]), dtype=dtype)
 
                 A_predict, kron_prod = t_m_m_with_kron_prod_HTD(
-                    feature.reshape((-1,)), B_t, U_l, U_r, A_predict, kron_prod)
+                    index.reshape((-1,)), B_t, U_l, U_r, A_predict, kron_prod)
 
-                node.update_cache({"kron_prod": kron_prod.astype(dtype)})
+                self.update_buffer({"kron_prod": kron_prod.astype(dtype)})
+                self.update_buffer({"index": index.reshape((-1,))})
                 return A_predict.astype(dtype)
 
             """ inner """
-            if node.is_inner():
+            if self.is_inner():
 
                 U_t = np.zeros((U_l.shape[0] * U_r.shape[0], B_t.shape[1]), dtype=dtype)
-                index = np.linspace(0,
+                index_inner = np.linspace(0,
                                     U_l.shape[0] * U_r.shape[0] * B_t.shape[1] - 1,
                                     U_l.shape[0] * U_r.shape[0] * B_t.shape[1], dtype=int)
                 kron_prod = np.zeros((U_l.shape[0] * U_r.shape[0], B_t.shape[0]), dtype=dtype)
-                U_t, kron_prod = t_m_m_with_kron_prod_HTD(index, B_t, U_l, U_r, U_t, kron_prod)
+                U_t, kron_prod = t_m_m_with_kron_prod_HTD(index_inner, B_t, U_l, U_r, U_t, kron_prod)
 
                 """ batch normalisation """
                 if BN:
-                    """BN paper:https://arxiv.org/abs/1502.03167v3
-                    U_t_BN is the input U_t to the B_t, equivalent to papers x_i while
-                    U_t equivalent to paper's x_i hat
-                    Gamma and Beta are the trainable parameters of BN"""
-
-                    node.update_cache({"U_t_BN": U_t.astype(dtype)})
-                    Beta = node.get_cache("Beta")
-                    Gamma = node.get_cache("Gamma")
-                    mean = U_t.mean(dtype=dtype)
-                    var = U_t.var(dtype=dtype)
-                    U_t_mean = U_t - mean
-                    U_t_var = U_t_mean / np.sqrt(var ** 2 + 1e-8)
-                    U_t = Gamma * U_t_var + Beta
-                    node.update_cache({"mean": mean})
-                    node.update_cache({"var": var})
+                    batch_norm = self.get_param("BN")
+                    U_t = batch_norm(U_t)
+                    self.update_param({"BN": batch_norm})
 
                 # activation function
                 if activation is not None:
@@ -99,29 +78,35 @@ class HTD_kernel(Kernel):
                 # Dropout layer
                 thres = np.random.rand(*U_t.shape).astype(dtype)
                 U_t[thres <= DO_rate] = 0
-                node.update_cache({"thres": thres})
+                self.update_buffer({"thres": thres})
 
-                node.update_cache({"kron_prod": kron_prod, "U_t": U_t})
+                self.update_buffer({"kron_prod": kron_prod, "U_t": U_t})
+                return U_t
+
 
     @staticmethod
-    def node_backward(node: Node,
-                      feature,
+    def node_backward(self: Node,
+                      U_l,
+                      U_r,
+                      grad_0,
+                      l_is_leaf,
+                      r_is_leaf,
                       activation,
                       BN,
                       LN,
                       DO_rate,
-                      dtype=np.float64):
+                      dtype=DTYPE,
+                      *args,
+                      **kwargs):
         ##################### root
-        if node.is_root():
+        if self.is_root():
             """ 0: read cached C and W and initial gradient """
-            cache = node.get_cache()
-            kron_prod = cache["kron_prod"]
-            B_t = cache["B_t"]
-            grad_0 = cache["grad_0"]
-            index = cache["index"]
+            buffer = self.get_buffer()
+            params = self.get_param()
+            kron_prod = buffer["kron_prod"]
+            B_t = params["B_t"]
+            index = buffer["index"]
 
-            U_l = node.left.get_cache("U_t")
-            U_r = node.right.get_cache("U_t")
             U_l_x, U_l_y = U_l.shape
             U_r_x, U_r_y = U_r.shape
 
@@ -137,18 +122,18 @@ class HTD_kernel(Kernel):
                                                             grad_l=np.zeros((U_l_x, U_l_y)),
                                                             grad_r=np.zeros((U_r_x, U_r_y)))
 
-            node.update_cache({"B_t_grad": grad_B_t.astype(dtype)})
-            node.left.update_cache({"grad_0": grad_kron_left.astype(dtype)})
-            node.right.update_cache({"grad_0": grad_kron_right.astype(dtype)})
+            self.update_buffer({"B_t_grad": grad_B_t.astype(dtype)})
+            return grad_kron_left.astype(dtype), grad_kron_right.astype(dtype)
+
 
         ##################### inner
-        if node.is_inner():
-            cache = node.get_cache()
-            B_t = cache["B_t"]
-            kron_prod = cache["kron_prod"]
-            grad_0 = cache["grad_0"]
-            U_t = cache["U_t"]
-            thres = cache["thres"]
+        elif self.is_inner():
+            buffer = self.get_buffer()
+            param = self.get_param()
+            B_t = param["B_t"]
+            kron_prod = buffer["kron_prod"]
+            U_t = buffer["U_t"]
+            thres = buffer["thres"]
 
             """ 0 DO layer """
             grad_0[thres < DO_rate] = 0
@@ -159,56 +144,44 @@ class HTD_kernel(Kernel):
 
             """ 2 Batch normalisation gradient """
             if BN:
-                """ 
-                U_t_BN is the input U_t to the B_t, equivalent to papers x_i while
-                U_t equivalent to paper's x_i hat
-                """
-                U_t_BN = cache["U_t_BN"]
-                mean = U_t_BN.mean()
-                var = U_t_BN.var()
-                Gamma = cache["Gamma"]
-
-                node.update_cache({"Beta_grad": grad_0})
-                node.update_cache({"Gamma_grad": grad_0 * U_t})
-                grad_0 = grad_0 * Gamma
-                grad_var = grad_0 * (U_t_BN - mean) * -0.5 * (var + 1e-8) ** -1.5
-                grad_mean = grad_0 * -1 / np.sqrt(var + 1e-8) + grad_var * np.sum(-2 * (U_t_BN - mean)) / U_t_BN.size
-                grad_0 = grad_0 * 1 / np.sqrt(var + 1e-8) + grad_var * 2 * (
-                        U_t_BN - mean) / U_t_BN.size + grad_mean / U_t_BN.size
+                batch_norm = self.get_param("BN")
+                grad_0 = batch_norm.backward(grad_0)
 
             """ 3 inner product to children """
             grad_B_t = kron_prod.T @ grad_0
             grad_0 = grad_0 @ B_t.T
 
-            node.update_cache({"B_t_grad": grad_B_t.astype(dtype)})
+            self.update_buffer({"B_t_grad": grad_B_t.astype(dtype)})
 
             """ 4 gradient of child node"""
-            U_l = node.left.get_cache("U_t")
-            U_r = node.right.get_cache("U_t")
             U_l_x, U_l_y = U_l.shape
             U_r_x, U_r_y = U_r.shape
 
-            if node.left.is_leaf():
+            if l_is_leaf:
                 grad_kron_left = None
             else:
                 grad_kron_left = np.zeros((U_l_x, U_l_y))
 
-            if node.right.is_leaf():
+            if r_is_leaf:
                 grad_kron_right = None
             else:
                 grad_kron_right = np.zeros((U_r_x, U_r_y))
 
             if grad_kron_left is not None or grad_kron_right is not None:
-                index = np.linspace(0, U_t.shape[0] - 1, U_t.shape[0], dtype=int)
-                grad_kron_left, grad_kron_right = kron_grad_HTD(index=index,
+                grad_kron_left, grad_kron_right = kron_grad_HTD(index=np.linspace(0, U_t.shape[0] - 1, U_t.shape[0], dtype=int),
                                                                 U_l=U_l,
                                                                 U_r=U_r,
                                                                 grad_0=grad_0,
                                                                 grad_l=grad_kron_left,
                                                                 grad_r=grad_kron_right)
 
-                node.left.update_cache({"grad_0": grad_kron_left})
-                node.right.update_cache({"grad_0": grad_kron_right})
+                return grad_kron_left, grad_kron_right
+
+            else:
+                return None, None
+
+        elif self.is_leaf():
+            return None, None
 
 
 @njit(parallel=True, nogil=True, fastmath=True)

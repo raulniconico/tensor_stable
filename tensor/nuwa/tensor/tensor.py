@@ -1,7 +1,7 @@
 import numpy as np
 import sys
 sys.path.append("core")
-from ..btree.btree import Node
+from ..tree.tree import Node
 
 from .core import numpy_core as numpy_core
 # import nuwa.tensor.core.torch_core as torch_core
@@ -17,7 +17,7 @@ class Tensor(Node):
     # TORCH_DTYPE = {"float32": torch.float32, "float64": torch.float64}
     DEVICE = ["cpu", "gpu"]
 
-    def __init__(self, value, require_grad=False, device="cpu", dtype="float64"):
+    def __init__(self, value, require_grad=False, device="cpu", dtype="float32"):
         super().__init__()
         self.value = value
         self.grad = None

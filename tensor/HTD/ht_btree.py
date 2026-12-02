@@ -1,45 +1,166 @@
-import pickle
 import time
+from collections import defaultdict
+from typing import List, Union, Optional, Any
+
 import numpy as np
+from matplotlib import pyplot as plt
 
-from ..nuwa import Btree
-from ..nuwa import Node
-from ..nuwa import NodeTask
+from ..nuwa import BNode, NodeTask, Btree, avail_poly
+from .util import node_construction_FBR, node_reconstruction_FBR
 
-# polynomial fit function dictionary
-POLYFIT = {"cheb": np.polynomial.chebyshev.chebfit,
-           "herm": np.polynomial.hermite.hermfit,
-           "lagu": np.polynomial.laguerre.lagfit,
-           "none": None}
+from ..nuwa import  svd, m_m_m, svd_random, t_m_m, DTYPE
 
-POLYVAL = {"cheb": np.polynomial.chebyshev.chebval,
-           "herm": np.polynomial.hermite.hermval,
-           "lagu": np.polynomial.laguerre.lagval}
 
 class HT_Btree(Btree):
-    def __init__(self, shape: tuple = None, poly: str = "none", device="cpu", model: str = None, dtype=np.float64):
+    def __init__(self,
+                 k: dict | int,
+                 A: Optional[np.ndarray] = None,
+                 mode: dict | None = None,
+                 poly: str = "none",
+                 deg: dict | int = 3,
+                 quad: Union[np.ndarray, list] = None,
+                 dim: int | None = None,
+                 device="cpu",
+                 dtype: np.dtype = DTYPE):
         """
-        HT_Btree contains many functions relate to HTD and HT-FBR. HT_Btree provides support for saving HT btree and
+        HT_Btree contains many functions relate to HTD and HT-FBR. HT_Btree provides support for saving HT tree and
         development for them.
 
-        To decomposite or reconstruct a HT_Btree, one needs to call HTD.decomposition.hsvd().
-
-        :param shape: tuple, None by default, shape of the tensor to be decomposited.
-        :param poly: str, None by default, the polynomial for interpolation. Check
-        :param device: str, "cpu" by default, current version only supports CPU
-        :param model: str, None by default, the algorithm of decomposition.
-        :param dtype: np.dtype, np.float64 by default
         """
 
-        assert poly in POLYFIT, f"the poly should be one of the following:{POLYFIT.keys()}"
+        assert poly in avail_poly(), f"the poly should be one of the following:{avail_poly().keys()}"
 
-        super().__init__()
-        self._cache = {"shape": None, "poly": None, "tensor_shape": None, "device": "cpu", "model": None}
-        self.shape = shape
+
+        super().__init__(dim=len(A.shape) if dim is None else dim, dtype=dtype)
+        self._buffer = {"shape": None, "poly": None, "tensor_shape": None, "device": "cpu", "model": None}
+        self.k = k
+        self.A = A
+        self.mode = mode
         self.poly = poly
+        self.deg = deg
+        self.quad = quad
         self.device = device
-        self.model = model
-        self.dtype = dtype
+
+        HT_Btree.init(self)
+
+    @property
+    def A(self):
+        return self._A
+
+    @A.setter
+    def A(self, A):
+        self._A = A
+
+    @property
+    def k(self):
+        return self._k
+
+    @k.setter
+    def k(self, k):
+        if isinstance(k, dict):
+            self._k = k
+        elif isinstance(k, int):
+            k_list = {}
+            for id in self.get_ids():
+                k_list[id] = k
+            self._k = k_list
+        else:
+            raise TypeError("k should be int or dict")
+
+    @property
+    def deg(self):
+        return self._deg
+
+    @deg.setter
+    def deg(self, deg):
+        if isinstance(deg, dict):
+            self._deg = deg
+        elif isinstance(deg, int):
+            deg_list = {}
+            for id in self.get_ids():
+                deg_list[id] = deg
+            self._deg = deg_list
+        else:
+            raise TypeError("deg should be int or dict")
+
+    @property
+    def poly(self):
+        return self._poly
+
+    @poly.setter
+    def poly(self, poly):
+        self._poly = poly
+
+    @property
+    def mode(self):
+        return self._mode
+
+    @mode.setter
+    def mode(self, mode: None | dict = None):
+        def create_mode_list(node: BNode, dim: int, mode_list: List | List[None]):
+            """
+            Initialize mode of node by dim of the tensor
+
+            :param node: Node
+            :param dim: int, dimension of the tensor
+            :return: None
+            """
+
+            """ root"""
+
+            # 0. initial root's param
+            if node.is_root():
+                mode = np.arange(dim)
+                node.update_buffer({"mode": mode})
+                mode_list[node.get_id()] = mode
+
+            # 0.initial non-root's param
+            else:
+                mode = mode_list[node.id]
+                node.update_buffer({"mode": mode})
+
+            length = int(mode.size)
+            if length == 1:
+                return mode_list
+            else:
+                if length % 2 != 0:
+                    mode_list[node.get_left()] = mode[: length // 2 + 1]
+                    mode_list[node.get_right()] = mode[length // 2 + 1:]
+                else:
+                    mode_list[node.get_left()] = mode[: length // 2]
+                    mode_list[node.get_right()] = mode[length // 2:]
+            return mode_list
+
+        if mode is None:
+            dim = self.dim
+            mode_list = [None for _ in range(len(self.get_nodes()))]
+            for i, node in enumerate(self.nodes):
+                mode_list = create_mode_list(node=node, dim=dim, mode_list=mode_list)
+            self._mode = mode_list
+        else:
+            self._mode = mode
+
+
+    def init_rank(self):
+        def node_init_rank(node, rank:dict):
+            if isinstance(rank, dict):
+                node_rank = rank[node.get_id()]
+                node.update_buffer({"rank": node_rank})
+            else:
+                raise TypeError("rank should be int or dict")
+
+        self.distribute_task(NodeTask(node_init_rank, self.k), start_node_task=True)
+
+    def init_deg(self):
+        def node_init_deg(node, deg: dict):
+            if node.is_leaf():
+                if isinstance(deg, dict):
+                    node_deg = deg[node.get_id()]
+                    node.update_buffer({"deg": node_deg})
+                else:
+                    raise TypeError("deg should be int or dict")
+        if self.poly is not None:
+            self.distribute_task(NodeTask(node_init_deg, self.deg), start_node_task=True)
 
     def init_mode(self) -> None:
         """
@@ -49,237 +170,399 @@ class HT_Btree(Btree):
 
         :return: None
         """
-        dim = len(self.shape)
-        node_task = NodeTask(self.node_initial_mode, dim)
-        self.distribute_task(node_task, start_node_task=True, sequence="root_to_leaves")
+        def node_init_mode_custom(node, mode:dict):
+            node_mode = mode[node.get_id()]
+            node.update_buffer({"mode": node_mode})
 
-    @classmethod
-    def empty(cls, shape: tuple = None):
-        """
-        Create a new empty btree with given shape.
+        self.distribute_task(NodeTask(node_init_mode_custom, self.mode), start_node_task=True)
 
-        :param shape: tuple, the shape of the tensor
-        :return:
-        """
-        btree = cls()
-        btree.shape = shape
-        dim = len(shape)
-        node_task = NodeTask(cls.node_initial_mode, dim)
-        btree.distribute_task(node_task, start_node_task=True, sequence="root_to_leaves")
-        return btree
 
-    def save(self, file: str = f'cache_{time.time()}') -> None:
-        """
-        Save binary tree into .btree file
-
-        :param file: str, location of the file to save
-        :return: None
-        """
-        file = file + ".btree"
-        with open(file, 'wb+') as outfile:
-            pickle.dump(self, outfile)
-
-    @classmethod
-    def load(cls, file: str):
-        """
-        Load btree from file.
-
-        :param file: the position of saved tree.
-        :return:
-        """
-        file = open(file, 'rb')
-        btree = pickle.load(file)
-        if (type(btree) == cls) or issubclass(type(btree), cls):
-            return btree
-        else:
-            raise ValueError("The loaded file is not a valid btree")
-
-    @staticmethod
-    def node_initial_mode(node: Node, dim: int) -> None:
-        """
-        Initialize mode of node by dim of the tensor
-
-        :param node: Node
-        :param dim: int, dimension of the tensor
-        :return: None
-        """
-
-        """ root"""
-        # 0. initial root's param
-        if node.is_root():
-            mode = np.arange(dim)
-            node.update_cache({"mode": mode})
-
-        # 0.initial non-root's param
-        else:
-            mode = node.get_cache("mode")
-
-        # 0.1 create child node
-        length = int(mode.size)
-        if length == 1:
-            return
-        else:
-            if length % 2 != 0:
-                node.left = Node()
-                node.left.update_cache({"mode": mode[: length // 2 + 1]})
-
-                node.right = Node()
-                node.right.update_cache({"mode": mode[length // 2 + 1:]})
-            else:
-                node.left = Node()
-                node.left.update_cache({"mode": mode[: length // 2]})
-
-                node.right = Node()
-                node.right.update_cache({"mode": mode[length // 2:]})
-        return
+    def init(self):
+        self.init_rank()
+        self.init_deg()
+        self.init_mode()
 
     def get_singular_value_list(self) -> list:
         """
         Return a singular value list contains all the singular values in each level.
-        The Nth element of the list is the ensemble of singular values in each layer of btree.
+        The Nth element of the list is the ensemble of singular values in each layer of tree.
 
-        :return: singular_value_list: list. List of size l same as the depth of btree. [] at 0th element.
+        :return: singular_value_list: list. List of size l same as the depth of tree. [] at 0th element.
         """
-
-        def node_get_singular_value(node: Node, singular_value_list) -> list:
+        def node_get_singular_value(node: BNode) -> Any | None:
             if node.is_inner() or node.is_leaf():
-                assert node.get_cache("epsilon") is not None, "error in getting singular value. No epsilon founded. " \
-                                                              "Need to first initiate a HT_Btree and call hsvd()"
-                level = self.get_depth(node)
-                singular_value_list[level].append(node.get_cache('epsilon'))
-            return singular_value_list
+                assert node.get_buffer("epsilon") is not None, "error in getting singular value. No epsilon founded. " \
+                                                               "Need to first initiate a HT_Btree and call hsvd()"
+                return node.get_buffer('epsilon')
+            elif node.is_root():
+                return None
 
-        singular_value_list = [[] for i in range(len(self.shape))]
-        task = NodeTask(node_get_singular_value, singular_value_list)
-        singular_value_list = self.distribute_task(task, start_node_task=True, sequence="root_to_leaves")
+        singular_value_list  = self.distribute_task(NodeTask(node_get_singular_value), start_node_task=True, sequence="root_to_leaves")
         return singular_value_list
 
     def get_singular_value_proportion(self) -> list:
         """
         Return a singular value cumulative proportion list.
-        The Nth element of the list is the ensemble of singular values' proportion in each layer of btree.
+        The Nth element of the list is the ensemble of singular values' proportion in each layer of tree.
 
         :return: singular_value_proportion_list: list
         """
-        singular_value_list = self.get_singular_value_list()
-        singular_value_proportion_list = [[] for i in range(len(self.shape))]
-        for level in range(1, len(self.shape)):
-            for singular in singular_value_list[level]:
-                singular_value_proportion_list[level].append(np.cumsum(singular) / np.sum(singular))
+
+        def node_get_singular_value_proportion(node: BNode) -> Any | None:
+            if node.is_inner() or node.is_leaf():
+                assert node.get_buffer("epsilon") is not None, "error in getting singular value. No epsilon founded. " \
+                                                               "Need to first initiate a HT_Btree and call hsvd()"
+                epsilon = node.get_buffer('epsilon')
+                return np.cumsum(epsilon) / np.sum(epsilon)
+            elif node.is_root():
+                return None
+
+        singular_value_proportion_list = self.distribute_task(NodeTask(node_get_singular_value_proportion), start_node_task=True, sequence="root_to_leaves")
         return singular_value_proportion_list
 
     def get_total_rank(self) -> int:
         """
         Count the total used node rank from a decomposed binary tree.
 
-        :param btree: btree
+        :param tree: tree
         :return total_rank: int, total node rank
         """
 
-        def node_count_rank(node: Node, total_rank) -> None:
+        def node_count_rank(node: BNode) -> int:
             if node.is_root():
-                return total_rank
+                return 0
             else:
-                rank = node.get_cache("rank")
-                node.parent.node_task.args[0] += rank
+                rank = node.get_buffer("rank")
+                return rank
 
-        total_rank = 0
-        total_rank = self.distribute_task(NodeTask(node_count_rank, total_rank),
-                                          sequence="leaves_to_root", start_node_task=True)
+        total_rank = self.distribute_task(NodeTask(node_count_rank),
+                                          sequence="leaves_to_root", start_node_task=True, collective="sum")
         return int(total_rank)
-
-    def get_rank_list(self) -> list:
-        """
-        Return rank in each level
-        The Nth element of the list is the ensemble of node ranks in each layer of btree.
-        :return: rank_list: list
-        """
-
-        def node_get_rank(node: Node, singular_value_list) -> list:
-            if node.is_inner() or node.is_leaf():
-                level = self.get_depth(node)
-                singular_value_list[level].append(node.get_cache("rank"))
-            return singular_value_list
-
-        rank_list = [[] for i in range(len(self.shape))]
-        task = NodeTask(node_get_rank, rank_list)
-        rank_list = self.distribute_task(task, start_node_task=True, sequence="root_to_leaves")
-        return rank_list
 
     def get_total_params(self) -> int:
         """
-        Get the total number of parameters in the btree.
+        Get the total number of parameters in the tree.
         Count all the size of B_t and U_t
 
         :return: total_params: int, total params in the binary tree
         """
 
-        def node_count_params(node: Node, total_params) -> None:
-            ######### root
-            if node.is_root():
-                total_params += node.get_cache("params")
-                return total_params
+        def node_get_params(node: BNode) -> dict:
 
-            ######### inner
-            if node.is_inner():
-                node.parent.node_task.args[0] += node.get_cache("params")
+            return node.get_param()
 
-            ######### leaf
-            if node.is_leaf():
-                node.parent.node_task.args[0] += node.get_cache("params")
-
-        total_params = 0
-        total_params = self.distribute_task(NodeTask(node_count_params, total_params),
+        total_params = self.distribute_task(NodeTask(node_get_params),
                                             sequence="leaves_to_root", start_node_task=True)
-        return int(total_params)
+        return total_params
+
+
+    @staticmethod
+    def node_params_number(node: BNode) -> int:
+        """
+        Number of parameters of a node: the transfer tensor B_t (and BN/LN weights) of non-leaf nodes, the factor of
+        leaf nodes (the polynomial coefficients U_c in HT-FBR, else U_t).
+        """
+        count = 0
+        param = node.get_param()
+        if "B_t" in param:
+            count += np.size(param["B_t"])
+        for key in ("BN", "LN"):
+            if key in param:
+                count += np.size(param[key].gamma) + np.size(param[key].beta)
+        if node.is_leaf():
+            for key in ("U_c", "U_t"):
+                if key in node.get_buffer():
+                    count += np.size(node.get_buffer(key))
+                    break
+        return count
+
+    def get_total_params_number(self) -> int:
+        return int(self.distribute_task(NodeTask(HT_Btree.node_params_number), sequence="leaves_to_root",
+                                        start_node_task=True, collective="sum"))
 
     def print_total_rank(self) -> None:
         """
         Count the total used node rank from a decomposed binary tree.
 
-        :param btree: btree
+        :param tree: tree
         :return total_rank: int, total node rank
         """
 
-        def node_count_rank(node: Node, total_rank) -> None:
-            if node.is_root():
-                return total_rank
-            else:
-                print(node.get_cache("mode"), ":", node.get_cache("rank"))
-                rank = node.get_cache("rank")
-                node.parent.node_task.args[0] += rank
+        def node_count_rank(node: BNode) -> int:
+            print(node.get_buffer("mode"), ":", node.get_buffer("rank"))
+            rank = node.get_buffer("rank")
+            return rank
 
         print("####### rank list #######")
-        total_rank = 0
-        total_rank = self.distribute_task(NodeTask(node_count_rank, total_rank),
-                                          sequence="leaves_to_root", start_node_task=True)
+        total_rank = self.distribute_task(NodeTask(node_count_rank),
+                                          sequence="leaves_to_root", start_node_task=True, collective="sum")
         print("total rank:", total_rank)
 
     def print_total_params(self) -> None:
         """
-        Get the total number of parameters in the btree.
+        Get the total number of parameters in the tree.
         Count all the size of B_t and U_t
 
         :return: total_params: int, total params in the binary tree
         """
 
-        def node_count_params(node: Node, total_params) -> None:
-            print(node.get_cache("mode"), ":", node.get_cache("params"))
-            ######### root
-            if node.is_root():
-                total_params += node.get_cache("params")
-                return total_params
-
-            ######### inner
-            if node.is_inner():
-                node.parent.node_task.args[0] += node.get_cache("params")
-
-            ######### leaf
-            if node.is_leaf():
-                node.parent.node_task.args[0] += node.get_cache("params")
+        def node_count_params(node: BNode) -> None:
+            print(node.get_buffer("mode"), ":", HT_Btree.node_params_number(node))
 
         print("####### param list #######")
-        total_params = 0
-        total_params = self.distribute_task(NodeTask(node_count_params, total_params),
-                                            sequence="leaves_to_root", start_node_task=True)
-        print("total params:", total_params)
+        self.distribute_task(NodeTask(node_count_params, ),
+                             sequence="leaves_to_root", start_node_task=True)
+        print("total params:", self.get_total_params_number())
+
+    @staticmethod
+    def SVD_nodewise(node: BNode,
+                     A: Union[np.ndarray],
+                     k: dict,
+                     random_SVD: bool,
+                     random_p: int,
+                     full_SVD: bool,
+                     dtype=DTYPE) -> None:
+        """
+        Calculate SVD of A_t on each node and save top k columns
+        of U_t: the left singular vector of A_t.
+
+        CLear A_t and U_t inside inner
+
+        :param node: Node
+        :param k: tuple, node rank of each node
+        :param dtype: type, dtype while calculation
+        :param random_SVD: bool, if use randomised SVD instead of numpy direct SVD method
+        :param random_p: int, randomised SVD parameter. It's the size of the random factor matrix for computing randomised
+                SVD
+        :param full_SVD: bool, numpy SVD parameter. If SVD a full matrix. See numpy.linalg.svd documentation for details
+
+        :return: None
+        """
+        ############### leaves and inner
+        if node.is_leaf() or node.is_inner():
+            assert node.get_buffer("mode") is not None, "Could not find 'mode' param in node's cache."
+            rank = node.get_buffer("rank")
+
+            # Define I_t and I_t_p
+            dim = len(A.shape)
+            I_t = node.get_buffer("mode")
+            I_t_p = [i for i in list(range(dim)) if i not in I_t]
+            shape0 = np.prod(np.array(A.shape)[I_t])
+            shape1 = np.prod(np.array(A.shape)[I_t_p])
+            for i in range(len(I_t)):
+                A = np.moveaxis(A, I_t[-1], 0)
+            # A_t
+            A_t = A.reshape((shape0, shape1)).astype(dtype)
+
+            # SVD
+            start = time.time()
+            if random_SVD:
+                U_t, S, VH = svd_random(A_t, rank, random_p, full_matrices=full_SVD)
+            else:
+                U_t, S, VH = svd(A_t, full_matrices=full_SVD)
+                U_t = U_t[:, :rank].astype(dtype)
+            finish = time.time()
+            # print("SVD: ", node.get_cache('mode'), finish - start)
+
+            # update U_t, rank and singular value
+            node.update_buffer({"epsilon": S.astype(dtype)})
+            node.update_buffer({"U_t": U_t.astype(dtype)})
+            node.update_buffer({"rank": U_t.shape[1]})
+
+        ############### root
+        if node.is_root():
+            A = A.astype(dtype)
+            node.update_buffer({"U_t": A})
+            node.update_buffer({"rank": 0})
+
+    @staticmethod
+    def construct_B_t(node: BNode, U_tl, U_tr, dtype):
+
+        ############### inner
+        if node.is_inner():
+            U_t = node.get_buffer("U_t")
+            # calculate B_t
+            start = time.time()
+            B_t = m_m_m(U_t, U_tl, U_tr).astype(dtype)
+            node.update_param({"B_t": B_t.astype(dtype)})
+            finish = time.time()
+            # print("m_m_m: ", node.get_cache('mode'), finish - start)
+
+        ############### root
+        if node.is_root():
+            U_t = node.get_buffer("U_t")
+
+            start = time.time()
+            B_t = m_m_m(U_t.reshape((-1, 1)), U_tl, U_tr).astype(dtype)
+            node.update_param({"B_t": B_t.astype(dtype)})
+            finish = time.time()
+            # print("m_m_m root: ", node.get_cache('mode'), finish - start)
+
+    def decomposition(self,
+                      random_SVD: bool = True,
+                      random_p: int = 10,
+                      full_SVD: bool = False):
+        assert self.A is not None, "tensor A should not be None."
+
+        # 3. calculate svd on each node
+        self.distribute_task(
+            NodeTask(self.SVD_nodewise,
+                     A=self.A,
+                     k=self.k,
+                     random_SVD=random_SVD,
+                     random_p=random_p,
+                     full_SVD=full_SVD,
+                     dtype=self.dtype),
+            sequence="leaves_to_root", start_node_task=True)
+
+        for id in self.get_non_leaf()[::-1]:
+            node = self.get_nodes(int(id))
+            U_tl = self.get_nodes(node.get_left()).get_buffer("U_t")
+            U_tr = self.get_nodes(node.get_right()).get_buffer("U_t")
+            self.construct_B_t(node, U_tl, U_tr, self.dtype)
+            if not self.is_leaf(node.get_left()):
+                self.get_nodes(node.get_left()).clean_buffer("U_t")
+            if not self.is_leaf(node.get_right()):
+                self.get_nodes(node.get_right()).clean_buffer("U_t")
+            if node.is_root():
+                self.get_nodes(node.get_id()).clean_buffer("U_t")
+
+        # 4.1  polynomial all nodes
+        if self.poly != "none":
+            for id in self.get_leaves():
+                node = self.get_nodes(int(id))
+                node_construction_FBR(node=node, poly=self.poly, deg=self.deg[id], quad=self.quad, dtype=self.dtype)
+        return self
+
+
+    def reconstruction(self,
+                       quad: Union[np.ndarray, list] = None,
+                       feature: Union[np.ndarray, list, List[int]] = None) -> np.ndarray:
+        """
+        Reconstruct tensor from factors and core tensor. Input a tree
+        returns a vector of result
+
+        :param btree: tree, a tree already HSVDed
+        :param quad: interpolation quadrature points
+        :param dtype: type, numpy dtype
+
+        :return: A_h: np.ndarray, vectorised reconstructed tensor
+        """
+
+        # node method
+        def node_reconstruction(node: BNode,
+                                feature,
+                                U_tl,
+                                U_tr,
+                                dtype):
+            """
+            HTD, using U_t and B_t directly
+
+            :param node:
+
+            :return: A_h, np.ndarray
+            """
+
+            ############### inner
+            if node.is_inner():
+                # reconstruction U_t from B_t, U_l and U_r
+
+                B_t = node.get_param("B_t")
+
+                start = time.time()
+                U_t = np.zeros((U_tl.shape[0] * U_tr.shape[0], B_t.shape[0]), dtype=dtype)
+                feature = np.linspace(0,
+                                      U_tl.shape[0] * U_tr.shape[0] * B_t.shape[0] - 1,
+                                      U_tl.shape[0] * U_tr.shape[0] * B_t.shape[0], dtype=int)
+                U_t = t_m_m(feature, B_t, U_tl, U_tr, U_t)
+
+                finish = time.time()
+                # print("tmm rec: ", node.get_cache('mode'), np.round(finish - start, 2), "s")
+                node.update_buffer({"U_t": U_t.astype(dtype)})
+
+            ############### root
+            if node.is_root():
+                # reconstruction U_t from B_t, U_l and U_r
+
+                B_t = node.get_param("B_t")
+
+                if feature is not None:
+                    start = time.time()
+                    values = np.zeros((feature.size, 1), dtype=dtype)
+                    A_h = t_m_m(feature, B_t, U_tl, U_tr, values).reshape(-1, 1).astype(dtype)
+                    finish = time.time()
+
+                    # print("tmm single entry: ", node.get_cache('mode'), np.round(finish - start, 2), "s")
+                    node.update_buffer({"A_h": A_h})
+
+                else:
+                    start = time.time()
+                    feature = np.linspace(0, U_tl.shape[0] * U_tr.shape[0] - 1, U_tl.shape[0] * U_tr.shape[0], dtype=int)
+                    values = np.zeros((U_tl.shape[0] * U_tr.shape[0], 1), dtype=dtype)
+                    A_h = t_m_m(feature, B_t, U_tl, U_tr, values).reshape((-1, 1)).astype(dtype)
+                    finish = time.time()
+                    # print("tmm cut rec: ", node.get_cache('mode'), np.round(finish - start, 2), "s")
+
+                    node.update_buffer({"A_h": A_h})
+                return A_h
+
+        ############### main task
+        # 1. reconstruction A_c: chebyshev
+        poly = self.poly
+        if poly != "none":
+            # Reconstruction with (U_c, B_t)
+            node_reconstruction_FBR(self, poly, quad)
+
+        dtype = self.dtype
+
+        for id in self.get_non_leaf()[::-1]:
+            node = self.get_nodes(int(id))
+            U_tl = self.get_nodes(node.get_left()).get_buffer("U_t")
+            U_tr = self.get_nodes(node.get_right()).get_buffer("U_t")
+            A_h = node_reconstruction(node=node, feature=feature, U_tl=U_tl, U_tr=U_tr, dtype=dtype)
+
+        return A_h
+
+    def draw(self):
+        """
+        Pretty-print a tree from parent-child dependencies.
+        """
+
+        def _print(node, prefix="", is_last=True):
+            connector = "└── " if is_last else "├── "
+
+            if "mode" in self._node_map[node].get_buffer().keys():
+                mode = self._node_map[node].get_buffer("mode")
+
+                print(prefix + connector + str(node) + ":" + str(mode))
+            else:
+                print(prefix + connector + str(node))
+
+            children = children_map.get(node, [])
+            for i, child in enumerate(children):
+                last = (i == len(children) - 1)
+                new_prefix = prefix + ("    " if is_last else "│   ")
+                _print(child, new_prefix, last)
+
+        # Build adjacency list
+        root = self.get_root()
+        children_map = defaultdict(list)
+        for parent, child in self._edge:
+            children_map[parent].append(child)
+
+        # Print root separately (no connector)
+        if "mode" in self._node_map[root].get_buffer().keys():
+            print(f"{root}: {self._node_map[root].get_buffer('mode')}")
+        else:
+            print(f"{root}")
+        children = children_map.get(root, [])
+        for i, child in enumerate(children):
+            _print(child, "", i == len(children) - 1)
+
+    def draw_leaf(self, id:int, cols:int=5):
+        assert id in self.get_leaves(), "id should be a leaf"
+        node = self._node_map[id]
+        U_t = node.get_buffer('U_t')
+        plt.title(f"Node {id} first {cols} columns")
+        for i in range(cols):
+            plt.plot(U_t[:, i])

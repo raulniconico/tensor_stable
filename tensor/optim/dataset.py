@@ -69,7 +69,7 @@ class Dataset:
         self._unique = unique
 
     def size_check(self):
-        # assert len(self.feature) == len(self.label), 'label and data should have the same shape'
+        assert self.feature.shape[0] == self.label.shape[0], 'label and data should have the same shape 0'
         return True
 
     def flush(self):

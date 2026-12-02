@@ -18,7 +18,12 @@ class ModelConfig:
                  lr: float = None,
                  decay: float = None,
                  sample_size: int = None,
-                 batch_size: int = None
+                 batch_size: int = None,
+                 quad: tuple = None,
+                 mode: dict = None,
+                 initialisation: str = None,
+                 init_rate: float = None,
+                 optimizer: str = None
                  ):
         self.name = name
         self.model = model
@@ -37,6 +42,12 @@ class ModelConfig:
         self.decay = decay
         self.sample_size = sample_size
         self.batch_size = batch_size
+        # 2.0 fields. "coor" and "init_factor" are kept for checkpoints written with 1.x
+        self.quad = quad
+        self.mode = mode
+        self.initialisation = initialisation
+        self.init_rate = init_rate
+        self.optimizer = optimizer
 
     def __call__(self, *args, **kwargs):
         return {"name": self.name,
@@ -55,7 +66,12 @@ class ModelConfig:
                 "lr": self.lr,
                 "decay": self.decay,
                 "sample_size": self.sample_size,
-                "batch_size": self.batch_size
+                "batch_size": self.batch_size,
+                "quad": getattr(self, "quad", None),
+                "mode": getattr(self, "mode", None),
+                "initialisation": getattr(self, "initialisation", None),
+                "init_rate": getattr(self, "init_rate", None),
+                "optimizer": getattr(self, "optimizer", None)
                 }
 
 def save(filename, dict):
